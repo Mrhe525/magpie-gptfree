@@ -34,6 +34,7 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
+  let lastStatsData = null, statsFilter = "available", statsQuotaSort = "desc";
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -331,10 +332,13 @@
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? "" : prefix + d.toLocaleString();
   }
-  function quotaBadgeInfo(account) {
-    const status = account.quotaStatus || (typeof account.imageQuota === "number"
+  function accountQuotaStatus(account) {
+    return account.quotaStatus || (typeof account.imageQuota === "number"
       ? (account.imageQuota === 0 ? "limited" : "available")
       : (account.quotaError ? "error" : "unchecked"));
+  }
+  function quotaBadgeInfo(account) {
+    const status = accountQuotaStatus(account);
     if (status === "available") {
       return {
         cls: "good",
@@ -396,6 +400,10 @@
     $("refreshAllPool").disabled = poolBusy || !hasRows;
     if ($("syncProviders")) $("syncProviders").disabled = poolBusy;
     if ($("refreshStatsQuota")) $("refreshStatsQuota").disabled = poolBusy || !hasRows;
+    if ($("refreshLimitedQuota")) {
+      const limitedCount = Number(lastStatsData?.quotaStats?.limited ?? 0);
+      $("refreshLimitedQuota").disabled = poolBusy || limitedCount === 0;
+    }
     if ($("reloadStats")) $("reloadStats").disabled = poolBusy;
   }
   async function refreshAccounts(payload) {
@@ -440,12 +448,15 @@
         await loadPool();
       }
       if (quotaOnly) {
-        if (res.failed > 0 && res.quotaChecked === 0) {
+        if (payload?.limitedOnly && res.total === 0) {
+          notice("当前没有限流账号需要检测");
+        } else if (res.failed > 0 && res.quotaChecked === 0) {
           const detail = res.results?.[0]?.quotaError || res.results?.[0]?.reason || "请检查代理或账号状态";
           notice("额度检测失败：" + res.failed + " 个账号查询失败（" + detail + "）", true);
         } else {
           const totalQ = res.quotaStats?.totalQuota ?? 0;
-          notice(`额度检测完成：已更新 ${res.quotaChecked ?? (res.valid + res.renewed)} 个账号 · 当前可用总剩余额度 ${totalQ}${res.failed ? ` · 失败 ${res.failed} 个` : ""}`);
+          const scopeText = payload?.limitedOnly ? "限流账号检测完成" : "额度检测完成";
+          notice(`${scopeText}：已更新 ${res.quotaChecked ?? (res.valid + res.renewed)} 个账号 · 当前可用总剩余额度 ${totalQ}${res.failed ? ` · 失败 ${res.failed} 个` : ""}`);
         }
       } else if (res.failed > 0 && res.renewed === 0 && res.valid === 0) {
         notice("检测完成：" + res.failed + " 个账号刷新失败，请检查代理或账号状态", true);
@@ -495,9 +506,71 @@
       checkingDraft = false;
     }
   }
+  const statsFilterLabels = {
+    all: "当前账号",
+    available: "可用账号",
+    limited: "限流账号",
+  };
+  function syncStatsControls(totalCount, visibleCount) {
+    const cards = document.querySelectorAll("#statsCards [data-stats-filter]");
+    for (const card of cards) {
+      const selected = card.dataset.statsFilter === statsFilter;
+      card.classList.toggle("is-selected", selected);
+      card.setAttribute("aria-pressed", selected ? "true" : "false");
+    }
+    const sortLabels = {
+      none: "剩余额度排序：默认 ↕",
+      desc: "剩余额度排序：从高到低 ↓",
+      asc: "剩余额度排序：从低到高 ↑",
+    };
+    const sortIcons = { none: "↕", desc: "↓", asc: "↑" };
+    if ($("statsQuotaSortBtn")) {
+      $("statsQuotaSortBtn").textContent = sortLabels[statsQuotaSort] || sortLabels.none;
+    }
+    if ($("statsQuotaSortIcon")) {
+      $("statsQuotaSortIcon").textContent = sortIcons[statsQuotaSort] || "↕";
+    }
+    if ($("statsQuotaSortTh")) {
+      $("statsQuotaSortTh").classList.toggle("is-sorted", statsQuotaSort !== "none");
+    }
+    if ($("statsTableSub")) {
+      const filterName = statsFilterLabels[statsFilter] || statsFilterLabels.available;
+      const countText = totalCount ? `当前显示「${filterName}」${visibleCount} / ${totalCount} 条 · ` : "";
+      $("statsTableSub").textContent = `${countText}点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度`;
+    }
+  }
+  function filterAndSortStatsAccounts(accounts) {
+    const list = Array.isArray(accounts) ? accounts : [];
+    const filtered = list.filter((account) => {
+      if (statsFilter === "all") return true;
+      const status = accountQuotaStatus(account);
+      if (statsFilter === "available") return status === "available";
+      if (statsFilter === "limited") return status === "limited";
+      return true;
+    });
+    if (statsQuotaSort === "none") return filtered;
+    const quotaValue = (account) => (typeof account.imageQuota === "number" && Number.isFinite(account.imageQuota)
+      ? account.imageQuota
+      : null);
+    return filtered
+      .map((account, index) => ({ account, index }))
+      .sort((a, b) => {
+        const qa = quotaValue(a.account);
+        const qb = quotaValue(b.account);
+        if (qa === null && qb === null) return a.index - b.index;
+        if (qa === null) return 1;
+        if (qb === null) return -1;
+        if (qa !== qb) {
+          return statsQuotaSort === "desc" ? qb - qa : qa - qb;
+        }
+        return a.index - b.index;
+      })
+      .map((entry) => entry.account);
+  }
   function renderStatsView(data) {
-    const qs = data?.quotaStats || {};
-    const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+    lastStatsData = data || { quotaStats: {}, accounts: [] };
+    const qs = lastStatsData?.quotaStats || {};
+    const accounts = Array.isArray(lastStatsData?.accounts) ? lastStatsData.accounts : [];
     const totalAccounts = Number(qs.total ?? accounts.length ?? 0);
     const activeAccounts = Number(qs.active ?? 0);
     const limitedAccounts = Number(qs.limited ?? 0);
@@ -527,6 +600,12 @@
     if ($("refreshStatsQuota")) {
       $("refreshStatsQuota").disabled = poolBusy || !accounts.length;
     }
+    if ($("refreshLimitedQuota")) {
+      $("refreshLimitedQuota").disabled = poolBusy || limitedAccounts === 0;
+      $("refreshLimitedQuota").textContent = limitedAccounts > 0
+        ? `一键检测限流账号 (${limitedAccounts})`
+        : "一键检测限流账号";
+    }
 
     const hint = $("statsHint");
     if (!accounts.length) {
@@ -546,6 +625,9 @@
       hint.textContent = "";
     }
 
+    const visibleAccounts = filterAndSortStatsAccounts(accounts);
+    syncStatsControls(accounts.length, visibleAccounts.length);
+
     const tbody = $("statsRows");
     if (!accounts.length) {
       const tr = el("tr");
@@ -555,9 +637,18 @@
       tbody.replaceChildren(tr);
       return;
     }
+    if (!visibleAccounts.length) {
+      const tr = el("tr");
+      const filterName = statsFilterLabels[statsFilter] || statsFilterLabels.available;
+      const td = el("td", "stats-empty", `当前筛选「${filterName}」下暂无匹配账号，可点击上方「当前账号」查看全部。`);
+      td.colSpan = 7;
+      tr.append(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
 
     const rows = [];
-    for (const account of accounts) {
+    for (const account of visibleAccounts) {
       const tr = el("tr");
       const q = quotaBadgeInfo(account);
       const nameTd = el("td");
@@ -574,6 +665,20 @@
 
       const statusTd = el("td");
       statusTd.append(el("span", "pill " + q.cls, q.statusLabel));
+      if (q.statusLabel && (account.quotaStatus === "limited" || (!account.quotaStatus && account.imageQuota === 0)) && account.quotaResetAt) {
+        const resetMs = Date.parse(account.quotaResetAt);
+        let resetNote = formatTime(account.quotaResetAt, "预计恢复 ");
+        if (Number.isFinite(resetMs)) {
+          const diffMs = resetMs - Date.now();
+          if (diffMs > 0) {
+            const mins = Math.max(1, Math.ceil(diffMs / 60_000));
+            resetNote = `${formatTime(account.quotaResetAt, "恢复 ")} · 约 ${mins} 分钟后自动刷新`;
+          } else {
+            resetNote = "已到恢复时间 · 自动刷新中";
+          }
+        }
+        statusTd.append(el("div", "status-sub", resetNote));
+      }
       tr.append(statusTd);
 
       const quotaTd = el("td", "quota-num", q.quotaCell);
@@ -744,6 +849,7 @@
     setPoolBusyState(poolBusy);
   }
   let poolSweepRefreshTimer = null;
+  let statsAutoRefreshTimer = null;
   let lastPoolRefreshAt = 0;
   function scheduleSweepFollowup(sweepRunning) {
     if (poolSweepRefreshTimer) {
@@ -756,6 +862,35 @@
         void loadPool();
       }, 3000);
     }
+  }
+  function scheduleStatsAutoRefresh(data) {
+    if (statsAutoRefreshTimer) {
+      clearTimeout(statsAutoRefreshTimer);
+      statsAutoRefreshTimer = null;
+    }
+    if (activeTab !== "stats" || poolBusy || busy) return;
+    if (data?.sweepRunning) {
+      statsAutoRefreshTimer = setTimeout(() => {
+        statsAutoRefreshTimer = null;
+        void loadStats();
+      }, 3000);
+      return;
+    }
+    const limitedList = (data?.accounts || []).filter((a) => accountQuotaStatus(a) === "limited");
+    if (!limitedList.length) return;
+    const now = Date.now();
+    let delayMs = 20_000;
+    for (const acc of limitedList) {
+      const resetMs = acc.quotaResetAt ? Date.parse(acc.quotaResetAt) : NaN;
+      if (Number.isFinite(resetMs)) {
+        const diff = resetMs <= now ? 10_000 : Math.min(20_000, Math.max(3_000, resetMs - now + 4_000));
+        delayMs = Math.min(delayMs, diff);
+      }
+    }
+    statsAutoRefreshTimer = setTimeout(() => {
+      statsAutoRefreshTimer = null;
+      void loadStats();
+    }, delayMs);
   }
   async function loadPool() {
     lastPoolRefreshAt = Date.now();
@@ -772,6 +907,7 @@
     try {
       const data = await api("stats");
       renderStatsView(data);
+      scheduleStatsAutoRefresh(data);
       renderPoolView({
         total: data.total,
         summary: {
@@ -1080,8 +1216,31 @@
     $("refreshAccounts").addEventListener("click", loadPool);
     $("refreshAllPool").addEventListener("click", () => refreshAccounts({ all: true }));
     $("syncProviders")?.addEventListener("click", syncProvidersNow);
+    $("refreshLimitedQuota")?.addEventListener("click", () => refreshAccounts({ limitedOnly: true, quotaOnly: true }));
     $("refreshStatsQuota")?.addEventListener("click", () => refreshAccounts({ all: true, quotaOnly: true }));
     $("reloadStats")?.addEventListener("click", loadStats);
+    const toggleStatsQuotaSort = () => {
+      statsQuotaSort = statsQuotaSort === "desc" ? "asc" : statsQuotaSort === "asc" ? "none" : "desc";
+      if (lastStatsData) renderStatsView(lastStatsData);
+      else syncStatsControls(0, 0);
+    };
+    $("statsQuotaSortBtn")?.addEventListener("click", toggleStatsQuotaSort);
+    $("statsQuotaSortTh")?.addEventListener("click", toggleStatsQuotaSort);
+    for (const card of document.querySelectorAll("#statsCards [data-stats-filter]")) {
+      const applyFilter = () => {
+        statsFilter = card.dataset.statsFilter || "available";
+        if (lastStatsData) renderStatsView(lastStatsData);
+        else syncStatsControls(0, 0);
+      };
+      card.addEventListener("click", applyFilter);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          applyFilter();
+        }
+      });
+    }
+    syncStatsControls(0, 0);
     $("savePolicy")?.addEventListener("click", savePolicy);
     $("runSweep")?.addEventListener("click", runSweepNow);
     $("reloadLogs")?.addEventListener("click", loadLogs);

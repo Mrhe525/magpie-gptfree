@@ -158,6 +158,7 @@
         <div class="section-head">
           <h2>生图额度统计</h2>
           <div class="pool-actions">
+            <button id="refreshLimitedQuota" type="button" class="btn secondary small">一键检测限流账号</button>
             <button id="refreshStatsQuota" type="button" class="btn primary small">刷新全部额度</button>
             <button id="reloadStats" type="button" class="btn secondary small">重新读取</button>
           </div>
@@ -168,20 +169,20 @@
           <input id="statsProxyInput" type="url" class="pool-proxy" spellcheck="false" autocomplete="off" aria-label="额度检测代理地址" placeholder="检测代理（可选）如 http://127.0.0.1:7890">
         </div>
         <div class="stats-grid" id="statsCards" aria-label="额度统计概览">
-          <article class="stat-card">
+          <article class="stat-card stat-card-filter" data-stats-filter="all" role="button" tabindex="0" aria-pressed="false" title="点击查看全部账号">
             <div class="stat-heading"><span>当前账号</span><span class="stat-icon" aria-hidden="true">◉</span></div>
             <strong id="statTotalAccounts">0</strong>
-            <span class="stat-note">号池中已入池账号数</span>
+            <span class="stat-note">点击查看全部已入池账号</span>
           </article>
-          <article class="stat-card stat-card-active">
+          <article class="stat-card stat-card-active stat-card-filter is-selected" data-stats-filter="available" role="button" tabindex="0" aria-pressed="true" title="点击仅显示可用账号">
             <div class="stat-heading"><span>可用账号</span><span class="stat-icon" aria-hidden="true">✓</span></div>
             <strong id="statActiveAccounts">0</strong>
-            <span class="stat-note">Token 有效且有剩余生图额度</span>
+            <span class="stat-note">默认筛选 · 仅显示可用账号</span>
           </article>
-          <article class="stat-card">
+          <article class="stat-card stat-card-filter" data-stats-filter="limited" role="button" tabindex="0" aria-pressed="false" title="点击仅显示限流账号">
             <div class="stat-heading"><span>限流账号</span><span class="stat-icon" aria-hidden="true">◷</span></div>
             <strong id="statLimitedAccounts">0</strong>
-            <span class="stat-note">剩余额度为 0 或触发限流</span>
+            <span class="stat-note">点击筛选剩余额度为 0 或限流</span>
           </article>
           <article class="stat-card">
             <div class="stat-heading"><span>剩余额度</span><span class="stat-icon" aria-hidden="true">▦</span></div>
@@ -202,7 +203,10 @@
         <div id="statsHint" class="stats-hint hidden" role="status"></div>
         <div class="section-head with-top">
           <h2>账号额度明细</h2>
-          <span id="statsTableSub" class="muted tiny">点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度</span>
+          <div class="stats-table-tools">
+            <span id="statsTableSub" class="muted tiny">点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度</span>
+            <button id="statsQuotaSortBtn" class="btn secondary small" type="button">剩余额度排序：从高到低 ↓</button>
+          </div>
         </div>
         <div class="table-wrap stats-table-wrap">
           <table>
@@ -211,7 +215,11 @@
                 <th>账号</th>
                 <th>类型</th>
                 <th>状态</th>
-                <th>剩余生图额度</th>
+                <th>
+                  <button id="statsQuotaSortTh" class="th-sort-btn is-sorted" type="button" aria-label="按剩余生图额度排序">
+                    <span>剩余生图额度</span><span id="statsQuotaSortIcon" class="sort-icon" aria-hidden="true">↓</span>
+                  </button>
+                </th>
                 <th>成功 / 失败</th>
                 <th>最近检测</th>
                 <th>操作</th>
