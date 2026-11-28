@@ -426,6 +426,49 @@ test("quota sweep reads quotaCheckedAt from pool stats and allows staleAfterMinu
   assert.equal(summary2.checked, 2);
 });
 
+test("runQuotaSweep immediately re-checks expired rate-limited accounts even inside staleAfterMinutes", async () => {
+  const nowMs = Date.now();
+  const statsStore = createInMemoryStatsStore();
+  // Both checked 10 minutes ago (within staleAfterMinutes=120):
+  // - healthy@example.com has quota > 0 -> should be skipped
+  // - expired@example.com has quota=0 and limitedUntil 1 minute ago -> must be re-checked!
+  await recordQuotaCheck(
+    { email: "healthy@example.com", quota: 8, hasImageLimit: true, planType: "free" },
+    { statsStore },
+  );
+  await recordQuotaCheck(
+    {
+      email: "expired@example.com",
+      quota: 0,
+      hasImageLimit: true,
+      planType: "free",
+      restoreAt: new Date(nowMs - 60_000).toISOString(),
+    },
+    { statsStore },
+  );
+  const probed = [];
+  const tenMinsAgo = new Date(nowMs - 10 * 60_000).toISOString();
+  const summary = await runQuotaSweep({
+    poolRead: async () => [
+      { email: "healthy@example.com", quotaCheckedAt: tenMinsAgo },
+      { email: "expired@example.com", quotaCheckedAt: tenMinsAgo },
+    ],
+    nowMs,
+    staleAfterMinutes: 120,
+    statsTarget: { statsStore },
+    probe: async (row) => {
+      probed.push(row.email);
+      return { ok: true, imageQuota: 15, rateLimited: false };
+    },
+    record: async () => {},
+  });
+
+  assert.deepEqual(probed, ["expired@example.com"]);
+  assert.equal(summary.checked, 1);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.ok, 1);
+});
+
 test("startQuotaSweep runNow tracks running state, clears previous timer, and honours stop()", async () => {
   let cleared = 0;
   let releaseProbe;

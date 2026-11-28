@@ -5,13 +5,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota, refreshPoolAccount,
-  setPoolEventsFile,
+  CODEX_BASE, discoverPoolModels, getInFlightImageCount, poolFetch, probeAccountImageQuota, refreshPoolAccount,
+  rotateAccountsForTest, setPoolEventsFile,
 } from "../lib/codex-pool.mjs";
 import {
   IMAGE_MODEL_ID,
   buildImageModelCatalog,
   checkWebImageQuota,
+  createPythonWorkerPool,
   executeWebImageGeneration,
   isImageModelId,
   parseImageRequest,
@@ -19,7 +20,8 @@ import {
   supportsGifOutput,
 } from "../lib/chatgpt-web-image.mjs";
 import {
-  createInMemoryStatsStore, isAccountRateLimited, readPoolStats, recordImageCall, recordQuotaCheck,
+  createInMemoryStatsStore, isAccountCoolingDown, isAccountRateLimited, isAccountUnavailable,
+  readPoolStats, recordImageCall, recordQuotaCheck,
   sanitizeStatsMessage, summarizePoolStats,
 } from "../lib/pool-stats.mjs";
 import { accountSlotTag, buildSlotAuthBody } from "../lib/pool-connection.mjs";
@@ -673,4 +675,110 @@ test("poolFetch image generation updates stats, avoids double-fail on 401 reauth
   const sAfterSecond = summarizePoolStats([accA, accB], await readPoolStats({ statsStore: store }));
   assert.equal(sAfterSecond.quotaStats.totalQuota, 3);
   assert.equal(sAfterSecond.quotaStats.totalSuccess, 2);
+});
+
+
+test("non-429 auth and 504 timeout failures trigger cooldown and deprioritization, cleared on success", async () => {
+  const store = createInMemoryStatsStore();
+  const badAuth = { email: "badauth@example.com", password: "p", totp: seed, accessToken: jwt(3600, "badauth@example.com") };
+  const flaky = { email: "flaky@example.com", password: "p", totp: seed, accessToken: jwt(3600, "flaky@example.com") };
+  const healthy = { email: "good@example.com", password: "p", totp: seed, accessToken: jwt(3600, "good@example.com") };
+
+  await recordImageCall(
+    { email: badAuth.email, success: false, httpStatus: 401, error: "mfa_verify_failed_403" },
+    { statsStore: store },
+  );
+  await recordImageCall(
+    { email: flaky.email, success: false, httpStatus: 504, error: "timeout" },
+    { statsStore: store },
+  );
+
+  let stats = await readPoolStats({ statsStore: store });
+  assert.equal(isAccountCoolingDown(badAuth.email, stats), true);
+  assert.equal(isAccountCoolingDown(flaky.email, stats), true);
+  assert.equal(isAccountUnavailable(badAuth.email, stats), true);
+  assert.equal(isAccountUnavailable(healthy.email, stats), false);
+
+  const ordered = rotateAccountsForTest([badAuth, flaky, healthy], stats, {
+    strategy: "roundRobin",
+    skipRateLimited: true,
+  });
+  assert.equal(ordered[0].email, healthy.email);
+
+  // Success resets consecutiveFails and clears cooldown
+  await recordImageCall({ email: flaky.email, success: true, count: 1 }, { statsStore: store });
+  stats = await readPoolStats({ statsStore: store });
+  assert.equal(isAccountCoolingDown(flaky.email, stats), false);
+  assert.equal(stats.accounts[accountSlotTag(flaky.email)].consecutiveFails, 0);
+});
+
+test("poolFetch tracks in-flight slots and passes bounded poll_timeout_secs", async () => {
+  const accA = { email: "inflightA@example.com", password: "p", totp: seed, accessToken: jwt(3600, "inflightA@example.com") };
+  const accB = { email: "inflightB@example.com", password: "p", totp: seed, accessToken: jwt(3600, "inflightB@example.com") };
+  const seen = [];
+  let inFlightDuringCall = 0;
+
+  const res = await poolFetch(CODEX_BASE + "/images/generations", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-image-2.6", prompt: "test load balance" }),
+  }, {
+    read: async () => [accA, accB],
+    statsFile: null,
+    runWorker: async (payload, opts) => {
+      const email = payload.access_token === accA.accessToken ? accA.email : accB.email;
+      inFlightDuringCall = getInFlightImageCount(email);
+      seen.push({ email, poll_timeout_secs: payload.poll_timeout_secs, timeout: opts.timeout });
+      return { ok: true, created: 1, data: [{ b64_json: "AAA", media_type: "image/png" }] };
+    },
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(inFlightDuringCall, 1);
+  assert.equal(getInFlightImageCount(accA.email), 0);
+  assert.equal(getInFlightImageCount(accB.email), 0);
+  assert.ok(seen[0].poll_timeout_secs >= 60 && seen[0].poll_timeout_secs <= 95);
+  assert.ok(seen[0].timeout > 0 && seen[0].timeout <= 125_000);
+});
+
+test("createPythonWorkerPool reuses persistent Python worker processes and enforces maxWorkers", {
+  skip: !findPython(),
+}, async () => {
+  const pythonCmd = findPython();
+  const tmp = await mkdtemp(join(tmpdir(), "gptfree-pool-daemon-"));
+  const daemonScript = join(tmp, "echo_daemon.py");
+  await writeFile(
+    daemonScript,
+    "import json, os, sys, time\n" +
+      "while True:\n" +
+      "  line = sys.stdin.buffer.readline()\n" +
+      "  if not line: break\n" +
+      "  req = json.loads(line.decode('utf-8'))\n" +
+      "  if req.get('sleep'): time.sleep(req['sleep'])\n" +
+      "  sys.stdout.buffer.write((json.dumps({'ok': True, 'pid': os.getpid(), 'id': req.get('id')}) + '\\n').encode('utf-8'))\n" +
+      "  sys.stdout.buffer.flush()\n",
+    "utf8",
+  );
+  const pool = createPythonWorkerPool({
+    python: async () => pythonCmd,
+    workerPath: daemonScript,
+    maxWorkers: 2,
+    idleTtlMs: 5000,
+    maxJobsPerWorker: 10,
+  });
+  try {
+    // 1. Sequential reuse hits the same PID
+    const r1 = await pool.run({ id: 1 });
+    const r2 = await pool.run({ id: 2 });
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r1.pid, r2.pid);
+
+    // 2. Concurrent burst of 4 jobs shares at most 2 worker PIDs
+    const burst = await Promise.all([1, 2, 3, 4].map((id) => pool.run({ id, sleep: 0.05 })));
+    const pids = new Set(burst.map((b) => b.pid));
+    assert.ok(pids.size <= 2, `expected <= 2 PIDs, got ${pids.size}`);
+  } finally {
+    pool.destroyAll();
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

@@ -432,18 +432,41 @@ test("GUI exposes 额度统计 tab, per-account image quota pills, GET /api/stat
     },
   });
   try {
-    // 1. UI HTML, CSS and JS contain per-account quota + 额度统计 tab and zero forbidden APIs
-    for (const label of ['data-tab="stats"', "额度统计", "当前账号", "可用账号", "限流账号", "剩余额度", "成功调用", "失败调用", "refreshStatsQuota", "statsRows"]) {
+    // 1. UI HTML, CSS and JS contain per-account quota + 额度统计 tab, filter cards, quota sorting, and zero forbidden APIs
+    for (const label of [
+      'data-tab="stats"',
+      "额度统计",
+      "当前账号",
+      "可用账号",
+      "限流账号",
+      'data-stats-filter="all"',
+      'data-stats-filter="available"',
+      'data-stats-filter="limited"',
+      "statsQuotaSortBtn",
+      "statsQuotaSortTh",
+      "剩余额度",
+      "成功调用",
+      "失败调用",
+      "refreshLimitedQuota",
+      "refreshStatsQuota",
+      "statsRows",
+    ]) {
       assert(h.html.includes(label), "missing HTML element: " + label);
     }
     const styleCss = await (await fetch(h.base + "assets/style.css")).text();
     assert(styleCss.includes(".quota-pill"));
     assert(styleCss.includes(".stats-grid"));
     assert(styleCss.includes(".stat-card-active"));
+    assert(styleCss.includes(".stat-card-filter.is-selected"));
+    assert(styleCss.includes(".th-sort-btn"));
     const appJs = await (await fetch(h.base + "assets/app.js")).text();
     assert(appJs.includes('api("stats")'));
     assert(appJs.includes("quotaOnly: true"));
     assert(appJs.includes("生图额度："));
+    assert(appJs.includes('statsFilter = "available"'));
+    assert(appJs.includes('statsQuotaSort = "desc"'));
+    assert(appJs.includes("limitedOnly: true"));
+    assert(appJs.includes("filterAndSortStatsAccounts"));
     assert(!appJs.includes("innerHTML"));
     assert(!appJs.includes("localStorage"));
 
@@ -528,6 +551,46 @@ test("GUI keeps a page usable across a plugin-host restart (persisted capability
   } finally {
     await second.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GUI POST /api/accounts/refresh with limitedOnly refreshes only rate-limited accounts", async () => {
+  const alice = "alice@example.com";
+  const bob = "bob@example.com";
+  const records = [
+    { email: alice, accessToken: future(), totp: seed, password: "p1" },
+    { email: bob, accessToken: future(), totp: seed, password: "p2" },
+  ];
+  const store = createInMemoryStatsStore();
+  await recordQuotaCheck({ email: alice, quota: 9, hasImageLimit: true, planType: "free" }, { statsStore: store });
+  await recordQuotaCheck({ email: bob, quota: 0, hasImageLimit: true, planType: "free", restoreAt: new Date(Date.now() - 10_000).toISOString() }, { statsStore: store });
+
+  let workerCalls = 0;
+  const h = await harness({
+    poolRead: async () => records,
+    statsStore: store,
+    runWorker: async () => {
+      workerCalls++;
+      return { ok: true, quota: 14, restore_at: null, has_image_limit: true, plan_type: "free" };
+    },
+  });
+  try {
+    const res1 = await h.api("accounts/refresh", { limitedOnly: true, quotaOnly: true });
+    assert.equal(res1.status, 200);
+    assert.equal(workerCalls, 1);
+    assert.equal(res1.json.total, 1);
+    assert.equal(res1.json.quotaChecked, 1);
+    assert.equal(res1.json.quotaStats.active, 2);
+    assert.equal(res1.json.quotaStats.limited, 0);
+    assert.equal(res1.json.quotaStats.totalQuota, 23);
+
+    // Second run with zero limited accounts is a fast no-op
+    const res2 = await h.api("accounts/refresh", { limitedOnly: true, quotaOnly: true });
+    assert.equal(res2.status, 200);
+    assert.equal(workerCalls, 1);
+    assert.equal(res2.json.total, 0);
+  } finally {
+    await h.close();
   }
 });
 
