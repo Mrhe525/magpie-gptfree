@@ -1929,11 +1929,13 @@ class OpenAIWebImageClient:
                 frame_duration_ms=frame_duration_ms,
             )
             started_at = time.time()
+            mono_start = time.monotonic()
             self._bootstrap()
             requirements = self._get_chat_requirements()
             conduit_token = self._prepare_image_conversation(final_prompt, requirements)
             sse_resp = self._start_image_generation(final_prompt, requirements, conduit_token, references)
-            state = self._consume_image_sse(sse_resp, self.poll_timeout_secs)
+            sse_cap = min(self.poll_timeout_secs, 60.0)
+            state = self._consume_image_sse(sse_resp, sse_cap)
 
             conversation_id = state.conversation_id
             file_ids = [x for x in state.file_ids if x != "file_upload"]
@@ -1983,11 +1985,12 @@ class OpenAIWebImageClient:
                     )
 
             if conversation_id and ((not file_ids and not sediment_ids) or self.settle_secs > 0):
+                remaining_budget = max(45.0, self.poll_timeout_secs - max(0.0, time.monotonic() - mono_start))
                 polled_files, polled_sediments = self._poll_image_results(
                     conversation_id,
                     file_ids,
                     sediment_ids,
-                    timeout_secs=self.poll_timeout_secs,
+                    timeout_secs=min(self.poll_timeout_secs, remaining_budget),
                 )
                 _add_unique(file_ids, polled_files)
                 _add_unique(sediment_ids, polled_sediments)
@@ -2233,23 +2236,46 @@ def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
         }
 
 
+def _write_json_line(payload: Dict[str, Any]) -> None:
+    sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
 def main() -> None:
+    if "--serve-stdio" in sys.argv[1:]:
+        while True:
+            try:
+                raw_line = sys.stdin.buffer.readline(MAX_STDIN_BYTES)
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8").strip()
+                if not line:
+                    continue
+                data = json.loads(line)
+                result = handle_payload(data)
+                _write_json_line(result)
+            except Exception as exc:
+                _write_json_line({
+                    "ok": False,
+                    "http_status": 500,
+                    "error_code": "image_worker_error",
+                    "error": _sanitize_error_text(str(exc)),
+                })
+        return
+
     try:
         raw_bytes = sys.stdin.buffer.read(MAX_STDIN_BYTES)
         raw = raw_bytes.decode("utf-8") if raw_bytes else ""
         data = json.loads(raw) if raw else {}
         result = handle_payload(data)
-        sys.stdout.buffer.write((json.dumps(result, ensure_ascii=True) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
+        _write_json_line(result)
     except Exception as exc:
-        err_payload = {
+        _write_json_line({
             "ok": False,
             "http_status": 500,
             "error_code": "image_worker_error",
             "error": _sanitize_error_text(str(exc)),
-        }
-        sys.stdout.buffer.write((json.dumps(err_payload, ensure_ascii=True) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
+        })
 
 
 if __name__ == "__main__":
