@@ -33,6 +33,7 @@ try:
 except ImportError:
     requests = None
 
+from output_inspection import inspect_output, png_chunks
 from utils.turnstile import solve_turnstile_token
 from utils.web_pow import (
     DEFAULT_POW_SCRIPT,
@@ -449,44 +450,47 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
-def _decode_png_rgba(data: bytes) -> tuple[int, int, int, bytearray]:
+def returned_image_item(data, prompt, **options):
+    return {
+        "b64_json": base64.b64encode(data).decode("ascii"),
+        "media_type": sniff_image_mime(data),
+        "revised_prompt": prompt,
+        "inspection": inspect_output(data, detect_image_info, _decode_png_rgba,
+                                     (ImageWorkerError, ValueError, IndexError, struct.error), **options),
+    }
+
+
+def _decode_png_rgba(data: bytes, *, inspect_alpha=False) -> tuple[int, int, int, bytearray]:
     """Decode non-interlaced PNG into (width, height, color_type, rgba_bytearray)."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ImageWorkerError("Mask compositing requires PNG images", http_status=400, error_code="invalid_image")
-    pos = 8
     width = height = bit_depth = color_type = 0
     ihdr_seen = False
     plte = b""
     trns = b""
-    idat_parts: list[bytes] = []
+    idat_parts = []
 
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos : pos + 4])[0]
-        ctype = data[pos + 4 : pos + 8]
-        pos += 8
-        if pos + length + 4 > len(data):
-            raise ImageWorkerError("Truncated PNG chunk", http_status=400, error_code="invalid_image")
-        chunk_data = data[pos : pos + length]
-        pos += length + 4
-        if ctype == b"IHDR":
-            if length != 13:
-                raise ImageWorkerError("Invalid PNG IHDR", http_status=400, error_code="invalid_image")
-            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk_data)
-            if comp != 0 or filt != 0:
-                raise ImageWorkerError("Unsupported PNG compression or filter", http_status=400, error_code="invalid_image")
-            if interlace != 0:
-                raise ImageWorkerError("Interlaced PNG images are not supported with mask", http_status=400, error_code="invalid_image")
-            if color_type not in (0, 2, 3, 4, 6) or bit_depth not in (1, 2, 4, 8, 16):
-                raise ImageWorkerError("Unsupported PNG format", http_status=400, error_code="invalid_image")
-            ihdr_seen = True
-        elif ctype == b"PLTE":
-            plte = chunk_data
-        elif ctype == b"tRNS":
-            trns = chunk_data
-        elif ctype == b"IDAT":
-            idat_parts.append(chunk_data)
-        elif ctype == b"IEND":
-            break
+    try:
+        chunks = png_chunks(data)
+        for ctype, chunk_data in chunks:
+            if ctype == b"IHDR":
+                if ihdr_seen or len(chunk_data) != 13:
+                    raise ValueError("Invalid PNG header")
+                width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+                depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+                if comp or filt or interlace or bit_depth not in depths.get(color_type, ()):
+                    raise ValueError("Unsupported PNG format")
+                ihdr_seen = True
+            elif ctype == b"PLTE":
+                plte = chunk_data
+            elif ctype == b"tRNS":
+                trns = chunk_data
+            elif ctype == b"IDAT":
+                if len(idat_parts) >= 65536:
+                    raise ValueError("Too many PNG chunks")
+                idat_parts.append(chunk_data)
+    except ValueError as exc:
+        raise ImageWorkerError(str(exc), http_status=400, error_code="invalid_image") from exc
 
     if not ihdr_seen or width <= 0 or height <= 0 or not idat_parts:
         raise ImageWorkerError("Malformed PNG image", http_status=400, error_code="invalid_image")
@@ -496,15 +500,22 @@ def _decode_png_rgba(data: bytes) -> tuple[int, int, int, bytearray]:
     bpp = max(1, (bits_per_pixel + 7) // 8)
     scanline_len = (width * bits_per_pixel + 7) // 8
     expected_bytes = height * (1 + scanline_len)
-    if expected_bytes > MAX_PNG_DECODED_BYTES:
+    pixel_memory = 2 * expected_bytes + height * 96 + width * height * 4 + 2 * scanline_len
+    if pixel_memory > MAX_PNG_DECODED_BYTES:
         raise ImageWorkerError("PNG image is too large to composite", http_status=400, error_code="invalid_image")
 
     try:
-        raw = zlib.decompress(b"".join(idat_parts))
+        raw = bytearray()
+        stream = zlib.decompressobj()
+        for part in idat_parts:
+            for start in range(0, len(part), 65536):
+                raw.extend(stream.decompress(part[start:start + 65536], expected_bytes + 1 - len(raw)))
+                if len(raw) > expected_bytes or stream.unused_data:
+                    raise zlib.error("Unexpected decompressed size")
     except zlib.error as exc:
         raise ImageWorkerError("Corrupt PNG IDAT stream", http_status=400, error_code="invalid_image") from exc
 
-    if len(raw) < expected_bytes:
+    if len(raw) != expected_bytes or not stream.eof:
         raise ImageWorkerError("Incomplete PNG image data", http_status=400, error_code="invalid_image")
 
     # Unfilter scanlines
@@ -589,9 +600,14 @@ def _decode_png_rgba(data: bytes) -> tuple[int, int, int, bytearray]:
                 elif color_type == 4:
                     g = row[base]
                     a = row[base + 2]
+                    if inspect_alpha and a == 255 and row[base + 3] != 255:
+                        a = 254
                     rgba[out_idx : out_idx + 4] = (g, g, g, a)
                 elif color_type == 6:
-                    rgba[out_idx : out_idx + 4] = (row[base], row[base + 2], row[base + 4], row[base + 6])
+                    alpha = row[base + 6]
+                    if inspect_alpha and alpha == 255 and row[base + 7] != 255:
+                        alpha = 254
+                    rgba[out_idx : out_idx + 4] = (row[base], row[base + 2], row[base + 4], alpha)
                 out_idx += 4
         else:
             # 1, 2, or 4 bit depth (color types 0 or 3)
@@ -971,6 +987,9 @@ class OpenAIWebImageClient:
         self.poll_interval_secs = max(0.05, float(poll_interval_secs))
         self.settle_secs = max(0.0, float(settle_secs))
         self.cleanup_conversation = bool(cleanup_conversation)
+        self.on_progress = None
+        self.submission_attempted = False
+        self.receipt = ""
 
         if session is not None:
             self.session = session
@@ -1119,18 +1138,21 @@ class OpenAIWebImageClient:
         raise UpstreamHTTPError(context, status, body, retry_after=retry_after)
 
     @staticmethod
-    def extract_image_quota(limits_progress: Any) -> tuple[int, str | None, bool]:
+    def extract_image_quota(limits_progress: Any) -> tuple[int | None, str | None, bool]:
         if isinstance(limits_progress, list):
             for item in limits_progress:
                 if isinstance(item, dict) and item.get("feature_name") == "image_gen":
                     raw_remaining = item.get("remaining")
-                    try:
-                        quota = max(0, int(raw_remaining if raw_remaining is not None else 0))
-                    except (TypeError, ValueError):
-                        quota = 0
+                    quota = None
+                    if type(raw_remaining) is int and 0 <= raw_remaining <= 2**53 - 1:
+                        quota = raw_remaining
+                    elif isinstance(raw_remaining, str) and re.fullmatch(r"[0-9]{1,16}", raw_remaining.strip()):
+                        parsed = int(raw_remaining)
+                        if parsed <= 2**53 - 1:
+                            quota = parsed
                     restore_at = str(item.get("reset_after") or "").strip() or None
                     return quota, restore_at, True
-        return 0, None, False
+        return None, None, False
 
     def check_image_quota(self, *, timezone_offset_min: int = -480) -> Dict[str, Any]:
         init_path = "/backend-api/conversation/init"
@@ -1448,6 +1470,13 @@ class OpenAIWebImageClient:
         self._ensure_ok(response, path)
         return response
 
+    def _progress(self, phase: str, receipt: str = "") -> None:
+        if self.on_progress:
+            event = {"type": "progress", "phase": phase}
+            if receipt:
+                event["receipt"] = receipt
+            self.on_progress(event)
+
     def _consume_image_sse(self, response: Any, hard_cap_secs: float) -> ConversationState:
         state = ConversationState()
         deadline = time.monotonic() + hard_cap_secs
@@ -1469,6 +1498,9 @@ class OpenAIWebImageClient:
                 if not isinstance(event, dict):
                     continue
                 _update_conversation_state(state, payload, event)
+                if not self.receipt and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", state.conversation_id or ""):
+                    self.receipt = state.conversation_id
+                    self._progress("receipt", self.receipt)
                 next_raw = _assistant_raw_text(event, state.raw_text)
                 state.raw_text = next_raw
                 state.text = _sanitize_output_text(next_raw)
@@ -1933,6 +1965,8 @@ class OpenAIWebImageClient:
             self._bootstrap()
             requirements = self._get_chat_requirements()
             conduit_token = self._prepare_image_conversation(final_prompt, requirements)
+            self._progress("submitting")
+            self.submission_attempted = True
             sse_resp = self._start_image_generation(final_prompt, requirements, conduit_token, references)
             sse_cap = min(self.poll_timeout_secs, 60.0)
             state = self._consume_image_sse(sse_resp, sse_cap)
@@ -1967,7 +2001,7 @@ class OpenAIWebImageClient:
                     conversation_id=conversation_id,
                 )
 
-            if should_poll and not conversation_id:
+            if should_poll and not conversation_id and self.on_progress is None:
                 conversation_id = self.find_conversation_by_prompt(final_prompt, started_at, timeout_secs=5.0)
 
             if not file_ids and not sediment_ids and conversation_id and not should_poll:
@@ -2012,6 +2046,7 @@ class OpenAIWebImageClient:
                     conversation_id=conversation_id,
                 )
 
+            self._progress("downloading")
             downloaded = self._download_image_bytes(urls)
             if not downloaded:
                 raise ImageWorkerError(
@@ -2022,11 +2057,8 @@ class OpenAIWebImageClient:
                 )
 
             data_items = [
-                {
-                    "b64_json": base64.b64encode(raw_bytes).decode("ascii"),
-                    "media_type": sniff_image_mime(raw_bytes),
-                    "revised_prompt": clean_prompt,
-                }
+                returned_image_item(raw_bytes, clean_prompt, output_format=output_format, size=size,
+                                    background=background, frame_count=frame_count)
                 for raw_bytes in downloaded
             ]
             return {
@@ -2074,7 +2106,12 @@ def _decode_stdin_images(entries: Any, *, field_name: str = "images") -> list[tu
     return decoded
 
 
-def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
+def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None) -> Dict[str, Any]:
+    client = None
+
+    def submission() -> str:
+        return "possibly_submitted" if client and client.submission_attempted else "not_submitted"
+
     action = data.get("action") if isinstance(data, dict) else None
     if not isinstance(data, dict) or action not in ("generate_image", "check_image_quota"):
         return {"ok": False, "http_status": 400, "error_code": "invalid_request", "error": "Invalid worker action"}
@@ -2157,6 +2194,7 @@ def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
             settle_secs=settle_secs,
             cleanup_conversation=cleanup,
         ) as client:
+            client.on_progress = on_progress if data.get("progress_events") else None
             return client.generate_image(
                 prompt=clean_prompt,
                 model=base_model,
@@ -2174,6 +2212,7 @@ def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
             "ok": False,
             "http_status": exc.http_status,
             "error_code": exc.error_code,
+            "submission": submission(),
             "error": _sanitize_error_text(str(exc)),
             **({"retry_after": exc.retry_after} if exc.retry_after is not None else {}),
         }
@@ -2216,6 +2255,7 @@ def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
             "ok": False,
             "http_status": out_status,
             "error_code": code,
+            "submission": submission(),
             "error": _sanitize_error_text(str(exc)),
             **({"retry_after": exc.retry_after} if exc.retry_after is not None else {}),
         }
@@ -2232,6 +2272,7 @@ def handle_payload(data: Any, *, session: Any = None) -> Dict[str, Any]:
             "ok": False,
             "http_status": 502,
             "error_code": "image_worker_error",
+            "submission": submission(),
             "error": _sanitize_error_text(msg),
         }
 
@@ -2252,7 +2293,7 @@ def main() -> None:
                 if not line:
                     continue
                 data = json.loads(line)
-                result = handle_payload(data)
+                result = handle_payload(data, on_progress=_write_json_line)
                 _write_json_line(result)
             except Exception as exc:
                 _write_json_line({
@@ -2267,7 +2308,7 @@ def main() -> None:
         raw_bytes = sys.stdin.buffer.read(MAX_STDIN_BYTES)
         raw = raw_bytes.decode("utf-8") if raw_bytes else ""
         data = json.loads(raw) if raw else {}
-        result = handle_payload(data)
+        result = handle_payload(data, on_progress=_write_json_line)
         _write_json_line(result)
     except Exception as exc:
         _write_json_line({

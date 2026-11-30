@@ -528,7 +528,7 @@ class ImageWorkerUnitTests(unittest.TestCase):
         self.assertEqual(res["plan_type"], "free")
         self.assertEqual(res["default_model_slug"], "auto")
 
-        # 2. Missing image_gen entry defaults to quota 0 and keeps working even if accounts/check fails
+        # Missing image_gen entry leaves the budget unknown.
         def empty_limits_handler(method, url, kwargs):
             if method == "POST" and url.endswith("/conversation/init"):
                 return FakeResponse(json_data={"limits_progress": []})
@@ -539,7 +539,13 @@ class ImageWorkerUnitTests(unittest.TestCase):
             session=FakeSession(empty_limits_handler),
         )
         self.assertTrue(res_empty["ok"])
-        self.assertEqual(res_empty["quota"], 0)
+        self.assertIsNone(res_empty["quota"])
+        for raw, expected in [(None, None), ("", None), (False, None), (-1, None), (1.5, None), ("invalid", None), (0, 0), ("3", 3)]:
+            with self.subTest(raw=raw):
+                parsed = image_worker.OpenAIWebImageClient.extract_image_quota([
+                    {"feature_name": "image_gen", "remaining": raw},
+                ])
+                self.assertEqual(parsed, (expected, None, True))
         self.assertFalse(res_empty["has_image_limit"])
         self.assertIsNone(res_empty["restore_at"])
 
