@@ -296,7 +296,7 @@ test("GUI logs endpoint returns newest-last events and honours the limit", async
   const dir = await tempDir("gui-logs");
   const eventsFile = join(dir, "pool-events.jsonl");
   const lines = Array.from({ length: 12 }, (_, i) =>
-    JSON.stringify({ t: new Date().toISOString(), event: "image_call", slot: `s${i}`, ok: i % 2 === 0 }));
+    JSON.stringify({ t: new Date().toISOString(), event: "image_call", slot: `s${i.toString(16).padStart(10, "0")}`, ok: i % 2 === 0 }));
   await writeFile(eventsFile, lines.join("\n") + "\n", "utf8");
 
   const harness = await openService({
@@ -310,7 +310,7 @@ test("GUI logs endpoint returns newest-last events and honours the limit", async
   try {
     const data = await harness.api("logs?limit=5");
     assert.equal(data.events.length, 5);
-    assert.equal(data.events[4].slot, "s11");
+    assert.equal(data.events[4].slot, "s000000000b");
     assert.ok(!JSON.stringify(data).includes("@"));
   } finally {
     await harness.close();
@@ -447,11 +447,12 @@ test("runQuotaSweep immediately re-checks expired rate-limited accounts even ins
     { statsStore },
   );
   const probed = [];
+  const accessToken = `fixture.${Buffer.from(JSON.stringify({ exp: nowMs / 1000 + 3600 })).toString("base64url")}.fixture`;
   const tenMinsAgo = new Date(nowMs - 10 * 60_000).toISOString();
   const summary = await runQuotaSweep({
     poolRead: async () => [
-      { email: "healthy@example.com", quotaCheckedAt: tenMinsAgo },
-      { email: "expired@example.com", quotaCheckedAt: tenMinsAgo },
+      { email: "healthy@example.com", quotaCheckedAt: tenMinsAgo, accessToken },
+      { email: "expired@example.com", quotaCheckedAt: tenMinsAgo, accessToken },
     ],
     nowMs,
     staleAfterMinutes: 120,

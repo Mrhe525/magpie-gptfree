@@ -1,11 +1,16 @@
 import { strict as assert } from "node:assert";
+import { catalogDiagnostics } from "../lib/gui-service.mjs";
+import { forgetCapabilities } from "../lib/pool-capabilities.mjs";
+import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { test } from "node:test";
 
 import {
   CODEX_BASE,
+  CODEX_VERSION,
   discoverPoolModels,
   isCodexToken,
   isWebOnlyToken,
+  verifyAccessToken,
   poolFetch,
 } from "../lib/codex-pool.mjs";
 import {
@@ -52,36 +57,134 @@ test("token capability detection separates Platform Web tokens from Codex tokens
   assert.equal(isCodexToken("opaque-token"), true);
 });
 
-test("discoverPoolModels includes verified Web text models for Platform OAuth accounts", async () => {
-  const pTok = platformJwt();
-  const fetcher = async (url) => {
-    assert.equal(String(url), `${CODEX_BASE}/models?client_version=0.118.0`);
-    return new Response(
-      JSON.stringify({
-        models: [
-          { slug: "gpt-6-luna", display_name: "GPT-6 Luna" },
-          { slug: "gpt-5.6-luna", display_name: "GPT-5.6 Luna" },
-        ],
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  };
-
-  const models = await discoverPoolModels({
-    read: async () => [{ email: "free@example.com", accessToken: pTok }],
-    fetcher,
+test("discovery uses the versioned upstream catalog and preserves HTTP rejection", async () => {
+  const account = { email: "free@example.com", accessToken: platformJwt() };
+  const calls = [];
+  const discover = (fetcher) => discoverPoolModels({ read: async () => [account], fetcher });
+  const models = await discover(async (url, init) => {
+    calls.push([String(url), init.method]);
+    return Response.json({ models: [{ slug: "fixture-only-model" }] });
   });
-
-  assert.equal(models["gpt-6-luna"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["gpt-5.6-luna"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["gpt-5.6-terra"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["gpt-5-6"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["auto"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["gpt-image-2.6"].api.npm, "@ai-sdk/openai-compatible");
-  assert.equal("gpt-5.6-luna-wm" in models, false);
+  assert.deepEqual(calls, [[`${CODEX_BASE}/models?client_version=${CODEX_VERSION}`, "GET"]]);
+  assert.deepEqual(Object.keys(models), ["fixture-only-model"]);
+  assert.equal(models["fixture-only-model"].id, "fixture-only-model");
+  assert.deepEqual(await discover(async () => new Response(null, { status: 401 })), {});
+  assert.deepEqual(await discover(async () => { throw Error("offline"); }), {});
 });
 
-test("extractWebTextRequest parses instructions, multi-turn items, tool calls, and reasoning", () => {
+test("account-specific model discovery uses only the chosen account and coalesces concurrent refreshes", async t => {
+  const first = { email: 'other@example.invalid', accessToken: platformJwt(3600, 'other@example.invalid') };
+  const selected = { email: 'chosen@example.invalid', accessToken: platformJwt(3600, 'chosen@example.invalid') };
+  t.after(() => { forgetCapabilities(first.email); forgetCapabilities(selected.email); });
+  const queried = [];
+  const request = async (_url, { headers }) => {
+    const token = headers.get('Authorization').slice('Bearer '.length);
+    queried.push(token === selected.accessToken ? 'chosen' : 'other');
+    return Response.json({ models: [{ slug: token === selected.accessToken ? 'chosen-model' : 'other-model' }] });
+  };
+  const discover = () => discoverPoolModels({ read: async () => [first, selected], fetcher: request,
+    preferredSlot: accountSlotTag(selected.email) });
+  const results = await Promise.all([discover(), discover()]);
+  assert.deepEqual(results.map(models => Object.keys(models)), [['chosen-model'], ['chosen-model']]);
+  assert.deepEqual(queried, ['chosen']);
+  assert.deepEqual(Object.keys(await discover()), ['chosen-model']);
+  assert.deepEqual(queried, ['chosen']);
+});
+
+test("mixed image, text and required tools never reach a text worker", async () => {
+  const raw = { model: "fixture-only-model", tools: [{ type: "function", name: "fixture" }],
+    tool_choice: "required", input: [{ role: "user", content: [
+      { type: "input_image", image_url: "fixture" }, { type: "input_text", text: "hello" },
+    ] }] };
+  const accounts = [{ email: "free@example.com", accessToken: platformJwt() },
+    { email: "codex@example.com", accessToken: codexJwt() }];
+  let workers = 0;
+  const res = await poolFetch(`${CODEX_BASE}/responses`, { body: JSON.stringify(raw) }, {
+    read: async () => accounts, fetcher: async () => { workers++; throw Error("unexpected fetch"); },
+    webTextRunner: async () => { workers++; return { ok: true, text: "unexpected" }; },
+  });
+  assert.equal(workers, 0);
+  assert.equal(res.status, 400);
+  const { error } = await res.json();
+  assert.equal(error.code, "unsupported_capability");
+  assert.match(error.message, /image/);
+  assert.match(error.message, /tool/);
+  assert.throws(() => extractWebTextRequest(raw), { code: "unsupported_capability" });
+});
+
+test("rich requests use one verified catalog and preserve all tool and message inputs", async () => {
+  const account = { email: "rich@example.com", accessToken: codexJwt() };
+  const read = async () => [account];
+  const slug = "fixture-rich";
+  const request = { model: slug, tool_choice: "required", tools: [{ type: "function", name: "fixture", parameters: { type: "object" } }],
+    input: [{ role: "user", content: [{ type: "input_text", text: "hello" }, { type: "input_image", image_url: "fixture:image" }] }] };
+  let calls = 0;
+  const send = () => poolFetch(`${CODEX_BASE}/responses`, { body: JSON.stringify(request) }, {
+    read, fetcher: async (url, init) => {
+      calls++;
+      assert.equal(String(url), `${CODEX_BASE}/responses`);
+      const body = JSON.parse(init.body);
+      for (const key of Object.keys(request)) assert.deepEqual(body[key], request[key]);
+      return new Response(null, { status: 403 });
+    },
+  });
+  const model = { slug, input_modalities: ["text", "image"], supports_tools: true };
+  const discover = () => discoverPoolModels({ read, fetcher: async () => Response.json({ models: [model],
+    available_models: ["available-fixture"], requestable_models: [{ slug: "requestable-fixture" }] }) });
+  assert.deepEqual(Object.keys(await discover()), [slug]);
+  assert.equal((await send()).status, 400);
+  model.supports_required_tool_choice = true;
+  await discover();
+  const diagnostics = catalogDiagnostics(account).codex;
+  assert.deepEqual(diagnostics.available, ["available-fixture"]);
+  assert.deepEqual(diagnostics.requestable, ["requestable-fixture"]);
+  assert.equal((await send()).status, 403);
+  assert.equal((await send()).status, 400);
+  assert.equal(calls, 1);
+  assert.deepEqual(catalogDiagnostics(account).codex.available, []);
+  assert.equal(catalogDiagnostics(account).codex.status, "rejected");
+});
+
+test("catalog denial supersedes pending success and keeps HTTP and offline outcomes distinct", async () => {
+  const account = { email: "race@example.com", accessToken: codexJwt() };
+  const probe = (fetcher) => verifyAccessToken(account.accessToken, { expectedEmail: account.email, fetcher });
+  let release;
+  const pending = probe(() => new Promise((resolve) => { release = resolve; }));
+  assert.deepEqual(await probe(async () => new Response(null, { status: 401 })),
+    { accepted: false, status: 401, reason: "status_401", models: {} });
+  release(Response.json({ models: [{ slug: "stale" }] }));
+  assert.equal((await pending).accepted, false);
+  assert.deepEqual(await probe(async () => { throw Error("offline"); }),
+    { accepted: false, status: null, reason: "network_error", models: {} });
+  assert.equal(catalogDiagnostics(account).codex.status, "rejected");
+  assert.equal(catalogDiagnostics(account).webText.status, "pending");
+  assert.equal(catalogDiagnostics({ ...account, accessToken: codexJwt(7200) }).codex.status, "pending");
+  await probe(async () => Response.json({ models: [{ slug: "current" }] }));
+  forgetCapabilities(account.email);
+  assert.deepEqual(catalogDiagnostics(account).codex.verified, []);
+});
+
+test("text stream keeps delivered text and records channel rejection without another worker", async () => {
+  const account = { email: "stream@example.com", accessToken: platformJwt(3600, "stream@example.com") };
+  const body = { model: "gpt-6-luna", input: "dummy" };
+  const send = (stream, worker) => executeWebTextGeneration(JSON.stringify({ ...body, stream }), [account], { worker });
+  await send(false, async () => ({ ok: true, text: "ok" }));
+  assert.deepEqual(catalogDiagnostics(account).webText.verified, [body.model]);
+  let workers = 0;
+  const response = await send(true, async (_payload, { onDelta }) => {
+    workers++;
+    onDelta("fixture prefix");
+    return { ok: false, http_status: 403, error: "denied" };
+  });
+  const events = await response.text();
+  assert.match(events, /fixture prefix/);
+  assert.match(events, /event: error/);
+  assert.equal(workers, 1);
+  assert.deepEqual(catalogDiagnostics(account).webText.verified, []);
+  assert.equal(catalogDiagnostics(account).webText.status, "rejected");
+});
+
+test("extractWebTextRequest parses instructions, multi-turn items and reasoning", () => {
   const req = extractWebTextRequest(
     JSON.stringify({
       model: "gptfree-pool/gpt-5.6-terra",
@@ -91,8 +194,7 @@ test("extractWebTextRequest parses instructions, multi-turn items, tool calls, a
       input: [
         { type: "reasoning", id: "rs_1" },
         { role: "user", content: [{ type: "input_text", text: "Check file" }] },
-        { type: "function_call", name: "read_file", arguments: "{\"path\":\"a.txt\"}" },
-        { type: "function_call_output", call_id: "call_1", output: "ok" },
+        { role: "assistant", content: "Checking" },
       ],
     }),
   );
@@ -104,8 +206,7 @@ test("extractWebTextRequest parses instructions, multi-turn items, tool calls, a
   assert.equal(req.messages[0].role, "system");
   assert.equal(req.messages[0].content, "Be accurate.");
   assert.equal(req.messages[1].role, "user");
-  assert.match(req.messages[2].content, /read_file/);
-  assert.match(req.messages[3].content, /call_1/);
+  assert.equal(req.messages[2].content, "Checking");
 
   assert.throws(() => extractWebTextRequest("{bad json"), /Invalid Responses request/);
   assert.throws(() => extractWebTextRequest(JSON.stringify({ model: "gpt-6-luna", input: "   " })), /at least one/);
@@ -154,60 +255,27 @@ test("poolFetch routes Platform Web accounts away from /codex/responses and form
   assert.match(sse, /"text":"4!"/);
 });
 
-test("executeWebTextGeneration handles 401 reauth, 429 failover, and non-streaming JSON responses", async () => {
-  clearTextCooldowns();
-  const tok1 = platformJwt(3600, "a1@example.com");
-  const tok1New = platformJwt(7200, "a1@example.com");
-  const tok2 = platformJwt(3600, "a2@example.com");
-  const calls = [];
-
-  const res = await executeWebTextGeneration(
-    JSON.stringify({ model: "gpt-5.6-luna", input: "hello", stream: false }),
-    [
-      { email: "a1@example.com", accessToken: tok1 },
-      { email: "a2@example.com", accessToken: tok2 },
-    ],
-    {
-      reauthenticate: async (acc) => ({ ...acc, accessToken: tok1New }),
-      worker: async (payload) => {
-        calls.push(payload.access_token);
-        if (payload.access_token === tok1) {
-          return { ok: false, http_status: 401, error_code: "invalid_token", error: "expired", token_invalid: true };
-        }
-        if (payload.access_token === tok1New) {
-          return { ok: false, http_status: 429, error_code: "rate_limit_exceeded", error: "rate limit", retry_after: 30 };
-        }
-        return { ok: true, text: "world" };
-      },
-    },
-  );
-
-  assert.deepEqual(calls, [tok1, tok1New, tok2]);
-  assert.equal(res.status, 200);
-  const body = await res.json();
-  assert.equal(body.object, "response");
-  assert.equal(body.status, "completed");
-  assert.equal(body.output_text, "world");
-  assert.equal(body.output[0].content[0].text, "world");
-
-  // Next call should put cooled-down a1 behind a2 without hitting a1 first
-  const nextCalls = [];
-  const res2 = await executeWebTextGeneration(
-    JSON.stringify({ model: "gpt-5.6-luna", input: "hello 2", stream: false }),
-    [
-      { email: "a1@example.com", accessToken: tok1New },
-      { email: "a2@example.com", accessToken: tok2 },
-    ],
-    {
-      worker: async (payload) => {
-        nextCalls.push(payload.access_token);
-        return { ok: true, text: "fast" };
-      },
-    },
-  );
-  assert.equal(res2.status, 200);
-  assert.deepEqual(nextCalls, [tok2]);
-  clearTextCooldowns();
+test("web text reports rejection on the selected account and stops each request", async () => {
+  const token = platformJwt(3600, "primary@example.com");
+  const accounts = [{ email: "primary@example.com", accessToken: token }, { email: "other@example.com", accessToken: platformJwt(3600, "other@example.com") }];
+  const body = JSON.stringify({ model: "gpt-5.6-luna", input: "hello", stream: false });
+  try {
+    for (const status of [401, 403, 429]) {
+      clearTextCooldowns();
+      let calls = 0;
+      const res = await executeWebTextGeneration(body, accounts, { worker: async payload => {
+        ++calls; assert.equal(payload.access_token, token);
+        return { ok: false, http_status: status, error_code: "denied", retry_after: 30 };
+      }});
+      assert.equal(res.status, status);
+      assert.equal(calls, 1);
+    }
+    const cooled = await executeWebTextGeneration(body, accounts, { worker: () => assert.fail("cooldown") });
+    assert.equal(cooled.status, 429);
+    clearTextCooldowns();
+    const healthy = await executeWebTextGeneration(body, accounts, { worker: async () => ({ ok: true, text: "world" }) });
+    assert.equal((await healthy.json()).output[0].content[0].text, "world");
+  } finally { clearTextCooldowns(); }
 });
 
 test("poolFetch switches to Web text if reauth produces a Platform token and runWebTextWorker validates missing token / abort", async () => {

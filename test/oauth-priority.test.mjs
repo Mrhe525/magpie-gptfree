@@ -11,6 +11,15 @@ import {
   openExternalUrl,
   parseCallbackInput,
 } from "../lib/web-oauth.mjs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { publicPoolEvent } from "../lib/pool-event.mjs";
+import { refreshCodexToken } from "../lib/web-oauth.mjs";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
+import { listPool, removePool, upsertPool } from "../lib/pool-vault.mjs";
 import { webOAuthMethod } from "../lib/provider-native-signin.mjs";
 import { createGuiService } from "../lib/gui-service.mjs";
 import { renewAccount, rotateAccountsForTest } from "../lib/codex-pool.mjs";
@@ -115,7 +124,7 @@ test("createWebOAuthFlow completes via loopback callback without leaking secrets
     assert.equal(done.planType, "plus");
     assert.equal(saved.length, 1);
     assert.equal(saved[0].email, "alice@example.com");
-    assert.equal(saved[0].refreshToken, "rt_secret_value");
+    assert.equal(saved[0].refreshToken, undefined);
     assert.equal(saved[0].authType, "oauth");
     const serialized = JSON.stringify(done);
     assert.ok(!serialized.includes("alice@example.com"), "raw email must not appear in status");
@@ -176,27 +185,170 @@ test("openExternalUrl only allows official https://auth.openai.com URLs", () => 
   assert.throws(() => openExternalUrl("javascript:alert(1)"), /仅允许打开官方 OpenAI/);
 });
 
-test("renewAccount refreshes OAuth accounts using refreshToken without requiring password", async () => {
-  const newAccess = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 7200, email: "oauth@example.com" });
-  const saved = [];
-  let httpLoginCalled = 0;
-  const updated = await renewAccount(
-    { email: "oauth@example.com", password: "", totp: "", accessToken: "old", refreshToken: "rt_old", authType: "oauth" },
-    {
-      authenticate: async () => { httpLoginCalled++; throw new Error("should not call password login"); },
-      refreshOAuth: async ({ refreshToken }) => {
-        assert.equal(refreshToken, "rt_old");
-        return { accessToken: newAccess, refreshToken: "rt_rotated", idToken: "id_new" };
-      },
-      verify: async (tok) => ({ accepted: tok === newAccess }),
-      save: async (rec) => { saved.push(rec); },
-    },
-  );
-  assert.equal(httpLoginCalled, 0);
-  assert.equal(updated.accessToken, newAccess);
-  assert.equal(updated.refreshToken, "rt_rotated");
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].refreshToken, "rt_rotated");
+test("unprovenanced grants cannot renew", async () => {
+  let calls = 0;
+  await assert.rejects(renewAccount({ email: "oauth@example.com", refreshToken: "fixture" }, {
+    refreshOAuth: () => { calls++; }, authenticate: () => { calls++; },
+  }), /重新授权/);
+  assert.equal(calls, 0);
+});
+
+async function registeredFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), "oauth-restart-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const socket = createServer();
+  socket.listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const redirect = `http://127.0.0.1:${socket.address().port}/fixture/callback`;
+  await new Promise(resolve => socket.close(resolve));
+  for (const [key, value] of Object.entries({ MAGPIE_GPTFREE_HOME: root,
+    MAGPIE_GPTFREE_OAUTH_CLIENT_ID: "fixture-only", MAGPIE_GPTFREE_OAUTH_REDIRECT_URI: redirect })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const flow = await createWebOAuthFlow({ fetcher: async (_, init) => {
+    const form = new URLSearchParams(init.body);
+    assert.equal(form.get("client_id"), "fixture-only");
+    assert.equal(form.get("redirect_uri"), redirect);
+    assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), params.get("code_challenge"));
+    return Response.json({ access_token: makeFakeJwt({ email: "fixture@example.com" }), refresh_token: "fixture-first" });
+  } });
+  const params = new URL(flow.url).searchParams;
+  assert.equal(params.get("scope"), "openid profile email offline_access");
+  assert.equal(params.has("originator"), false);
+  t.after(() => flow.cancel());
+  await assert.rejects(flow.submitCallback("bare-code"));
+  await assert.rejects(flow.submitCallback(`http://example.invalid/?code=fixture123&state=${flow.state}`));
+  assert.equal((await flow.submitCallback(`${redirect}?code=fixture123&state=${flow.state}`)).state, "done");
+  return root;
+}
+
+test("default browser vault survives restart and consumes one grant across two Node processes", async (t) => {
+  const root = await registeredFixture(t);
+  const [first] = await listPool({ root });
+  assert.equal(first.authType, "oauth");
+  assert.equal(first.refreshToken, "fixture-first");
+  assert.equal(first.idToken, undefined);
+  const script = `
+    import assert from 'node:assert/strict';
+    import { appendFile } from 'node:fs/promises';
+    import { once } from 'node:events';
+    import { listPool } from './lib/pool-vault.mjs';
+    import { renewAccount } from './lib/codex-pool.mjs';
+    import { refreshCodexToken } from './lib/web-oauth.mjs';
+    const [row] = await listPool();
+    if (process.argv[1] === 'renew') {
+      const start = once(process, 'message');
+      process.send('ready');
+      await start;
+      const next = await renewAccount(row, { refreshOAuth: opts => refreshCodexToken({ ...opts, fetcher: async (_, init) => {
+        assert.deepEqual(Object.fromEntries(new URLSearchParams(init.body)), { grant_type: 'refresh_token', client_id: 'fixture-only', refresh_token: 'fixture-first' });
+        await appendFile(process.env.MAGPIE_GPTFREE_HOME + '/calls', '1');
+        return Response.json({ access_token: 'fixture-access', refresh_token: 'fixture-next' });
+      } }), verify: async () => ({ accepted: true }) });
+      assert.equal(next.accessToken, 'fixture-access');
+    } else {
+      assert.equal(row.accessToken, 'fixture-access');
+      assert.equal(row.refreshToken, 'fixture-next');
+      assert.equal(row.generation, process.argv[2]);
+      assert.ok(row.revision > 1);
+    }
+    process.disconnect();`;
+  function worker(mode) {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script, mode, first.generation], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+    t.after(() => child.kill());
+    return { child, ready: mode === "renew" && once(child, "message"), exit: once(child, "exit") };
+  }
+  const workers = [worker("renew"), worker("renew")];
+  await Promise.all(workers.map(w => w.ready));
+  for (const w of workers) w.child.send("start");
+  for (const w of workers) assert.equal((await w.exit)[0], 0);
+  assert.equal((await worker("read").exit)[0], 0);
+  assert.equal(await readFile(join(root, "calls"), "utf8"), "1");
+});
+
+test("a deletion and password re-add invalidate an outstanding rotation", async t => {
+  await registeredFixture(t);
+  const [row] = await listPool();
+  const password = { email: row.email, password: "fixture-password", totp: "", accessToken: "fixture-password-access" };
+  const refreshOAuth = async () => {
+    await removePool(row.email);
+    await upsertPool(password);
+    return { accessToken: "late-access", refreshToken: "late-refresh" };
+  };
+  await assert.rejects(renewAccount(row, { refreshOAuth }), /重新授权/);
+  const [current] = await listPool();
+  assert.notEqual(current.generation, row.generation);
+  assert.equal(current.accessToken, password.accessToken);
+  await assert.rejects(upsertPool({ ...password, password: "" }), /密码账号/);
+  assert.equal((await listPool())[0].password, password.password);
+});
+
+test("rotation commit failure consumes the grant and prevents replay", async t => {
+  const root = await registeredFixture(t);
+  const [row] = await listPool();
+  let attempted = false;
+  const rename = fsPromises.rename;
+  try {
+    await assert.rejects(renewAccount(row, { refreshOAuth: async () => {
+      fsPromises.rename = async (from, to) => {
+        if (to === join(root, "pool.enc.json")) {
+          attempted = true;
+          throw new Error("fixture write failure");
+        }
+        return rename(from, to);
+      };
+      syncBuiltinESMExports();
+      return { accessToken: "rotated-access", refreshToken: "rotated-refresh" };
+    } }), /重新授权/);
+  } finally { fsPromises.rename = rename; syncBuiltinESMExports(); }
+  assert.equal(attempted, true);
+  const [latest] = await listPool();
+  assert.equal(latest.refreshToken, undefined);
+  assert.equal(latest.accessToken, "");
+  let calls = 0;
+  await assert.rejects(renewAccount(row, { refreshOAuth: () => { calls++; } }), /重新授权/);
+  assert.equal(calls, 0);
+});
+
+for (const failure of ["timeout", "invalid_grant"]) {
+  test(`registered refresh classifies ${failure} and coalesces concurrent requests`, async t => {
+    await registeredFixture(t);
+    const [row] = await listPool();
+    let calls = 0;
+    const refreshOAuth = opts => refreshCodexToken({ ...opts, fetcher: async () => {
+      calls++;
+      if (failure === "timeout") throw new Error("fixture-sensitive-detail");
+      return Response.json({ error: failure, error_description: "fixture-sensitive-detail" }, { status: 400 });
+    } });
+    const expected = failure === "timeout" ? /连接失败，可重试/ : /重新授权/;
+    await Promise.all([1, 2].map(() => assert.rejects(renewAccount(row, { refreshOAuth }), expected)));
+    assert.equal(calls, 1);
+    const [latest] = await listPool();
+    assert.equal(latest.accessToken, "");
+    assert.equal(latest.refreshToken, undefined);
+  });
+}
+
+test("registered client rejects borrowed IDs, non-loopback callbacks and configuration drift", async t => {
+  await registeredFixture(t);
+  const [row] = await listPool();
+  process.env.MAGPIE_GPTFREE_OAUTH_CLIENT_ID = "another-fixture";
+  let calls = 0;
+  await assert.rejects(renewAccount(row, { refreshOAuth: () => { calls++; } }), /重新授权/);
+  assert.equal(calls, 0);
+  assert.equal((await listPool())[0].refreshToken, "fixture-first");
+  process.env.MAGPIE_GPTFREE_OAUTH_CLIENT_ID = CODEX_CLIENT_ID;
+  await assert.rejects(createWebOAuthFlow(), /配置无效/);
+  process.env.MAGPIE_GPTFREE_OAUTH_CLIENT_ID = "fixture-only";
+  process.env.MAGPIE_GPTFREE_OAUTH_REDIRECT_URI = "http://example.invalid/callback";
+  await assert.rejects(createWebOAuthFlow(), /配置无效/);
+});
+
+test("public event projection drops credentials and arbitrary upstream text", () => {
+  const entry = { event: "quota_sweep", ok: false, reason: "fixture-detail", refreshToken: "fixture-grant", code: "fixture-grant" };
+  assert.deepEqual(publicPoolEvent(entry), { event: "quota_sweep", ok: false });
 });
 
 test("prioritySlots schedules priority pool accounts ahead of normal accounts across strategies", () => {

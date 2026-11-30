@@ -132,7 +132,7 @@ test("Responses payload is adapted for Codex backend and preserves tool input", 
   assert(b.include.includes("reasoning.encrypted_content"));
 });
 
-test("pool request uses local vault token and fails over when one account rate limits", async () => {
+test("pool request stops at the selected account rate limit", async () => {
   const account1 = { email: "a@example.com", password: "p", totp: seed, accessToken: jwt(3600) };
   const account2 = { email: "b@example.com", password: "p", totp: seed, accessToken: jwt(3600, "b@example.com") };
   const used = [];
@@ -148,10 +148,9 @@ test("pool request uses local vault token and fails over when one account rate l
   const response = await poolFetch(CODEX_BASE + "/responses",
     { body: '{"model":"gpt-6","input":"hi"}', method: "POST" },
     { read: async () => [account1, account2], fetcher: f });
-  assert.equal(response.status, 200);
-  assert.equal(used.length, 2);
-  assert.notEqual(used[0], used[1]);
-  assert.equal(await response.text(), "data: done\n\n");
+  assert.equal(response.status, 429);
+  assert.equal(used.length, 1);
+  assert.equal(await response.text(), "limited");
 });
 
 test("multi-account pool rotates across accounts on successive requests", async () => {
@@ -176,30 +175,18 @@ test("multi-account pool rotates across accounts on successive requests", async 
   assert.equal(new Set(seen).size, 3);
 });
 
-test("discoverPoolModels renews expired multi-account pool and skips failed accounts", async () => {
-  const dead = { email: "dead@example.com", password: "p", totp: seed, accessToken: jwt(-3600, "dead@example.com") };
-  const recoverable = { email: "ok@example.com", password: "p", totp: seed, accessToken: jwt(-3600, "ok@example.com") };
-  const renewedToken = jwt(3600, "ok@example.com");
+test("catalog discovery skips expired credentials without renewal", async () => {
+  let calls = 0;
   const models = await discoverPoolModels({
-    read: async () => [dead, recoverable],
-    reauthenticate: async (account) => {
-      if (account.email === "dead@example.com") throw new Error("locked");
-      return { ...account, accessToken: renewedToken };
-    },
-    fetcher: async (_url, opts) => {
-      if (opts.headers.get("authorization") === "Bearer " + renewedToken) return okModels();
-      return new Response("{}", { status: 401 });
-    },
+    read: async () => [{ email: "dead@example.com", accessToken: jwt(-3600, "dead@example.com") }],
+    fetcher: async () => { calls++; return okModels(); },
+    reauthenticate: async () => { calls++; },
   });
-  assert.deepEqual(Object.keys(models), [
-    "gpt-6", "gpt-image-2", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
-  ]);
-  assert.equal(models["gpt-6"].api.npm, "@ai-sdk/openai");
-  assert.equal(models["gpt-image-2"].api.npm, "@ai-sdk/openai-compatible");
-  assert.equal(models["gpt-image-2"].capabilities.output.image, true);
+  assert.equal(calls, 0);
+  assert.deepEqual(models, {});
 });
 
-test("preferredSlot tries the selected Magpie account first in poolFetch and discoverPoolModels, then fails over", async () => {
+test("preferredSlot is honored in poolFetch and discoverPoolModels", async () => {
   const accountA = { email: "alpha@example.com", password: "p", totp: seed, accessToken: jwt(3600, "alpha@example.com") };
   const accountB = { email: "beta@example.com", password: "p", totp: seed, accessToken: jwt(3600, "beta@example.com") };
   const slotB = accountSlotTag(accountB.email);
@@ -219,7 +206,7 @@ test("preferredSlot tries the selected Magpie account first in poolFetch and dis
   assert.equal(okRes.status, 200);
   assert.deepEqual(directAuths, ["Bearer " + accountB.accessToken]);
 
-  // 2. When preferred accountB returns 429, poolFetch fails over to accountA
+  // 2. An explicit denial stops this request.
   const failoverAuths = [];
   const failoverRes = await poolFetch(CODEX_BASE + "/responses",
     { body: '{"model":"gpt-6","input":"hi"}', method: "POST" },
@@ -234,13 +221,10 @@ test("preferredSlot tries the selected Magpie account first in poolFetch and dis
           : new Response("data: failover\n\n", { status: 200 });
       },
     });
-  assert.equal(failoverRes.status, 200);
-  assert.deepEqual(failoverAuths, [
-    "Bearer " + accountB.accessToken,
-    "Bearer " + accountA.accessToken,
-  ]);
+  assert.equal(failoverRes.status, 429);
+  assert.deepEqual(failoverAuths, ["Bearer " + accountB.accessToken]);
 
-  // 3. discoverPoolModels probes preferred slot first
+  // 3. Account-specific catalogs read only the selected account.
   const probeOrder = [];
   const catalog = await discoverPoolModels({
     read: async () => [accountA, accountB],
@@ -250,9 +234,7 @@ test("preferredSlot tries the selected Magpie account first in poolFetch and dis
       return okModels();
     },
   });
-  assert.deepEqual(Object.keys(catalog), [
-    "gpt-6", "gpt-image-2", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
-  ]);
+  assert.deepEqual(Object.keys(catalog), ["gpt-6"]);
   assert.deepEqual(probeOrder, ["Bearer " + accountB.accessToken]);
 
   // 4. GPTFreePoolPlugin wires auth.metadata.poolSlot cleanly into loader & models without throwing

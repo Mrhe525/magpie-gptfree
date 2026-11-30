@@ -274,6 +274,51 @@ test("GUI lists, refreshes and removes accounts using opaque ids, not raw emails
   } finally { await h.close(); }
 });
 
+test("daily image chart reads retained logs across Beijing midnight and keeps recorded totals after rotation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gptfree-daily-"));
+  const eventsFile = join(root, "pool-events.jsonl");
+  const statsFile = join(root, "pool-stats.json");
+  const nowMs = Date.parse("2026-11-28T16:30:00.000Z");
+  const line = (t, ok, event = "image_call") => JSON.stringify({ t, event, ok, slot: "s0123456789", secret: "fixture-secret" });
+  const earlierSuccess = line("2026-11-27T15:59:59.000Z", true);
+  await writeFile(eventsFile + ".1", [earlierSuccess, earlierSuccess, "{ malformed event"].join("\n") + "\n");
+  await writeFile(eventsFile, [line("2026-11-27T16:00:00.000Z", false),
+    line("2026-11-28T16:10:00.000Z", false, "quota_sweep"), line("2026-11-28T17:00:00.000Z", true)].join("\n") + "\n");
+  const h = await harness({ poolRead: async () => [], startSweep: null, eventsFile, statsFile, clock: () => nowMs });
+  try {
+    assert.equal((await h.api("stats/daily", undefined, { bearer: "" })).status, 403);
+    assert.equal((await h.api("stats/daily?days=7", undefined, { origin: "https://example.invalid" })).status, 403);
+    assert.equal((await h.api("stats/daily?days=31")).status, 400);
+    const { status, json } = await h.api("stats/daily");
+    assert.equal(status, 200);
+    assert.equal(json.timeZone, "Asia/Shanghai");
+    assert.equal(json.days.length, 14);
+    assert.equal(json.totals.success, 2);
+    assert.equal(json.totals.failed, 1);
+    assert.deepEqual(json.days.slice(-4), [
+      { date: "2026-11-26", success: null, failed: null },
+      { date: "2026-11-27", success: 2, failed: 0 },
+      { date: "2026-11-28", success: 0, failed: 1 },
+      { date: "2026-11-29", success: 0, failed: 0 },
+    ]);
+    assert.equal(json.coverageFrom, "2026-11-27T15:59:59.000Z");
+    assert.doesNotMatch(JSON.stringify(json), /fixture-secret|s0123456789/);
+
+    const eventTime = Date.parse("2026-11-28T16:29:59.000Z");
+    await Promise.all([
+      recordImageCall({ success: true, count: 2, eventTime }, { statsFile, eventsFile }),
+      recordImageCall({ success: false, eventTime }, { statsFile, eventsFile }),
+    ]);
+    await writeFile(eventsFile, "");
+    await rm(eventsFile + ".1");
+    const recent = (await h.api("stats/daily?days=7")).json;
+    assert.equal(recent.days.length, 7);
+    assert.deepEqual(recent.days.at(-1), { date: "2026-11-29", success: 2, failed: 1 });
+    assert.deepEqual(recent.totals, { success: 4, failed: 2 });
+    assert.equal((await h.api("stats/daily?days=30")).json.days.length, 30);
+  } finally { await h.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("GUI is restricted to loopback, never LAN-exposed", async () => {
   const bad = createGuiService({ port: 0, bind: "0.0.0.0" });
   await assert.rejects(bad.listen(), /127.0.0.1/);
@@ -485,6 +530,9 @@ test("GUI exposes 额度统计 tab, per-account image quota pills, GET /api/stat
     assert.equal(st1.json.summary.totalFail, 1);
     assert.equal(st1.json.accounts[0].imageQuota, 6);
     assert.equal(st1.json.accounts[0].quotaStatus, "available");
+    assert.equal(st1.json.accounts[0].observedRemaining, 7);
+    assert.equal(st1.json.accounts[0].estimatedRemaining, 6);
+    assert.equal(st1.json.accounts[0].canGenerate, true);
     assert.equal(st1.json.accounts[1].imageQuota, 0);
     assert.equal(st1.json.accounts[1].quotaStatus, "limited");
     assert(!JSON.stringify(st1.json).includes(alice));
