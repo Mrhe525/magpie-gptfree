@@ -6,7 +6,14 @@
 
 [![Magpie](https://img.shields.io/badge/Magpie-Plugin-3177d9)](https://github.com/yetone/magpie)
 [![license](https://img.shields.io/badge/license-MIT-16845c)](./package.json)
-[![version](https://img.shields.io/badge/version-0.7.0-a36207)](./package.json)
+[![version](https://img.shields.io/badge/version-0.7.1--local.2-a36207)](./package.json)
+
+## 本机版本的号池改动
+
+- 一次请求可以交付部分已完成的图片。打开「任务记录」查看每张图的状态、耗时和下载入口。已提交但回执未完成时，打开原授权账号的 ChatGPT 对话找回结果，也可把下载的原图保存回任务。提交前明确失败的分项可单独补做。
+- 额度页分开显示上次实测、本机估算和当前冷却。新增每日生图统计，可按北京时间查看最近 7、14 或 30 天的成功与失败调用。模型与附件能力以验证结果为依据。
+- 「检查运行环境」可核对 Python、依赖、加密库和网络。图片结果显示实际格式、尺寸、帧数和透明像素。前台生成优先于后台巡检。
+- 成品在服务器本机加密暂存 24 小时，任务记录保留 7 天。提示词和原始参考图仅短期保存在进程内存。网页授权自动续期只对配置了专用 OAuth 客户端且重新取得授权的账号生效，旧授权到期后请从网页重新授权。
 
 ---
 
