@@ -87,7 +87,7 @@ test('chat accounting reads on demand, ignores protocol headers, and forwards ca
 test('spawned and reusable workers parse fragmented progress and a coalesced terminal frame', async () => {
   const root = await mkdtemp(join(tmpdir(), 'gptfree-frames-'));
   const workerPath = join(root, 'fixture.py');
-  const python = async () => 'python3';
+  const python = async () => (process.platform === "win32" ? "python" : "python3");
   await writeFile(workerPath, `import sys,json\nfor line in sys.stdin:\n req=json.loads(line)\n print('{"type":"progress","phase":"submitting"}',flush=True)\n sys.stdout.write('{"type":"progress","phase":"receipt","receipt":"${receipt}"}\\n'+json.dumps({'ok':True,'id':req['id']})+'\\n');sys.stdout.flush()\n if '--serve-stdio' not in sys.argv:break\n`);
   const pool = createPythonWorkerPool({ python, workerPath, maxWorkers: 1 });
   try {

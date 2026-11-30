@@ -173,7 +173,7 @@ test("webOAuthMethod returns provider OAuth URL and completes via pasted callbac
   assert.equal(synced, 1);
 });
 
-test("openExternalUrl only allows official https://auth.openai.com URLs", () => {
+test("openExternalUrl only allows official https://auth.openai.com URLs and swallows spawn errors", () => {
   let called = null;
   openExternalUrl("https://auth.openai.com/oauth/authorize?client_id=test", {
     platform: "win32",
@@ -181,6 +181,17 @@ test("openExternalUrl only allows official https://auth.openai.com URLs", () => 
   });
   assert.equal(called.cmd, "rundll32.exe");
   assert.equal(called.opts.shell, false);
+  const listeners = {};
+  assert.doesNotThrow(() => openExternalUrl("https://auth.openai.com/oauth/authorize?client_id=test", {
+    platform: "linux",
+    spawner: () => ({ on(ev, fn) { listeners[ev] = fn; }, unref() {} }),
+  }));
+  assert.equal(typeof listeners.error, "function");
+  assert.doesNotThrow(() => listeners.error(Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" })));
+  assert.doesNotThrow(() => openExternalUrl("https://auth.openai.com/oauth/authorize?client_id=test", {
+    platform: "linux",
+    spawner: () => { throw new Error("ENOENT"); },
+  }));
   assert.throws(() => openExternalUrl("https://evil.example.com/oauth"), /仅允许打开官方 OpenAI/);
   assert.throws(() => openExternalUrl("javascript:alert(1)"), /仅允许打开官方 OpenAI/);
 });

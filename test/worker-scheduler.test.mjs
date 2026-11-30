@@ -6,7 +6,8 @@ import { runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
 
 const workerPath = fileURLToPath(new URL("./fixtures/scheduler-worker.py", import.meta.url));
 function fixture(t, options) {
-  const pool = createPythonWorkerPool({ python: () => "python3", workerPath, ...options });
+  const pythonCmd = process.platform === "win32" ? "python" : "python3";
+  const pool = createPythonWorkerPool({ python: () => pythonCmd, workerPath, ...options });
   t.after(() => pool.destroyAll());
   return pool;
 }
@@ -51,7 +52,7 @@ test("failed startup, recycling and serialization failure release permits", asyn
   let starts = 0;
   const pool = fixture(t, { maxWorkers: 1, maxJobsPerWorker: 1, python() {
     if (!starts++) throw new Error("fixture startup failure");
-    return "python3";
+    return process.platform === "win32" ? "python" : "python3";
   } });
   const failed = pool.run({}, { source: "sweep" });
   const invalid = pool.run({ id: 2n });

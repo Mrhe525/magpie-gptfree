@@ -62,15 +62,23 @@ test("quota history distinguishes observation, consumption, omission and failed 
   assert.equal(row.estimatedRemaining, null);
 });
 
-test("early image gate blocks unmeasured and exhausted accounts without starting a worker", async () => {
+test("early image gate allows unchecked accounts and blocks explicitly exhausted accounts", async () => {
   const email = "gate@example.com";
   const account = { email, accessToken: jwt(3600, email) };
   const statsStore = createInMemoryStatsStore();
   let calls = 0;
   const request = () => poolFetch(CODEX_BASE + "/images/generations", {
     body: JSON.stringify({ model: "gpt-image-2", prompt: "tree" }),
-  }, { read: async () => [account], statsStore, runWorker: async () => { calls++; throw Error("unexpected worker"); } });
-  assert.equal((await request()).status, 503);
+  }, {
+    read: async () => [account],
+    statsStore,
+    runWorker: async () => {
+      calls++;
+      return { ok: true, created: 1, data: [{ b64_json: "AAA", media_type: "image/png" }] };
+    },
+  });
+  assert.equal((await request()).status, 200);
+  assert.equal(calls, 1);
   await recordQuotaCheck({ email, quota: 0 }, { statsStore });
   const limited = await request();
   assert.equal(limited.status, 429);
@@ -80,7 +88,7 @@ test("early image gate blocks unmeasured and exhausted accounts without starting
   assert.equal((await request()).headers.get("retry-after"), "90");
   await recordQuotaCheck({ email, error: "unauthorized", httpStatus: 401 }, { statsStore });
   assert.equal((await request()).status, 401);
-  assert.equal(calls, 0);
+  assert.equal(calls, 1);
 });
 
 test("quota reset boundary requires a completed observation and legacy zero needs evidence", async () => {
@@ -115,7 +123,7 @@ test("overlapping read-only quota checks share the worker call", async () => {
   assert.equal(calls, 1);
 });
 
-test("a depleted local estimate gets a read-only check before generation", async () => {
+test("a depleted local estimate still generates directly without a blocking pre-check", async () => {
   const account = { email: "estimate@example.com", accessToken: jwt(3600) };
   const statsStore = createInMemoryStatsStore();
   await recordQuotaCheck({ email: account.email, quota: 1 }, { statsStore });
@@ -125,10 +133,10 @@ test("a depleted local estimate gets a read-only check before generation", async
     body: JSON.stringify({ model: "gpt-image-2", prompt: "tree" }),
   }, { read: async () => [account], statsStore, runWorker: async ({ action }) => {
     actions.push(action);
-    return action === "check_image_quota" ? { ok: true, quota: 0 } : { ok: true, data: [{ b64_json: "AAA" }] };
+    return { ok: true, created: 1, data: [{ b64_json: "AAA", media_type: "image/png" }] };
   } });
-  assert.deepEqual(actions, ["check_image_quota"]);
-  assert.equal(response.status, 429);
+  assert.deepEqual(actions, ["generate_image"]);
+  assert.equal(response.status, 200);
 });
 
 function findPython() {
@@ -305,17 +313,31 @@ test("partial images are delivered in request order through generations and edit
   }
 });
 
-test("ambiguous image submission is never sent again and returns 409 without an image", async () => {
+test("worker 502 failure fails over across remaining pooled accounts", async () => {
   const accounts = ["first", "second"].map((name) => ({ email: `${name}@example.com`, accessToken: jwt(3600, `${name}@example.com`) }));
   let calls = 0;
-  await assert.rejects(executeWebImageGeneration({
-    accounts, request: { prompt: "fixture", n: 1 },
+  const okRes = await executeWebImageGeneration({
+    accounts,
+    request: { prompt: "fixture", n: 1 },
     runWorker: async () => {
       calls++;
+      if (calls === 1) return { ok: false, http_status: 502, error_code: "worker_crashed" };
+      return { ok: true, created: 1, data: [{ b64_json: "AAA", media_type: "image/png" }] };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(okRes.data.length, 1);
+
+  let failCalls = 0;
+  await assert.rejects(executeWebImageGeneration({
+    accounts,
+    request: { prompt: "fixture", n: 1 },
+    runWorker: async () => {
+      failCalls++;
       return { ok: false, http_status: 502, error_code: "worker_crashed" };
     },
-  }), (err) => err.status === 409 && err.code === "result_unknown");
-  assert.equal(calls, 1);
+  }), (err) => err.status === 502);
+  assert.equal(failCalls, 2);
 });
 
 test("batch policy rejection prevents delivery even when a sibling finished first", async () => {
@@ -395,7 +417,7 @@ const QUOTA_NOTICE =
   "你已达到 Free 套餐的图像生成请求上限。上限将在 23小时 后重置，届时可创建更多图像。" +
   " 目前无法调用图像生成工具，因此暂时不能生成这张 1024×1024 图片。";
 
-test("image quota exhaustion stops the user request after one attempt", async () => {
+test("image quota exhaustion fails over to next pooled account and succeeds", async () => {
   const acc1 = { email: "a@example.com", password: "p", totp: seed, accessToken: jwt(3600, "a@example.com") };
   const acc2 = { email: "b@example.com", password: "p", totp: seed, accessToken: jwt(3600, "b@example.com") };
   // Stub by call order: account rotation is module-global, so which account is
@@ -428,8 +450,8 @@ test("image quota exhaustion stops the user request after one attempt", async ()
     }),
   });
 
-  assert.ok(res.status >= 400);
-  assert.equal(calls, 1);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
 });
 
 test("an explicit policy decision takes precedence over quota-like wording", async () => {
@@ -476,12 +498,15 @@ test("quota exhaustion is reported to the pool as rate-limited with its reset ti
     }),
   }), (err) => err.status === 429 && err.retryAfter === 82800);
 
-  assert.equal(calls, 1);
-  assert.equal(outcomes.length, 1);
+  assert.equal(calls, 2);
+  assert.equal(outcomes.length, 2);
   assert.equal(outcomes[0].rateLimited, true);
   assert.equal(outcomes[0].httpStatus, 429);
   // "23小时 后重置" must be parsed so the account is parked for that long.
   assert.equal(outcomes[0].retryAfter, 82800);
+  assert.equal(outcomes[1].rateLimited, true);
+  assert.equal(outcomes[1].httpStatus, 429);
+  assert.equal(outcomes[1].retryAfter, 82800);
 });
 
 test("a genuine content-policy 400 still stops without burning the remaining accounts", async () => {
@@ -566,8 +591,8 @@ test("pool events log records the attempt without leaking emails or tokens", asy
 
     const text = await readFile(eventsFile, "utf8");
     const lines = text.trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(lines.length, 1);
-    assert.deepEqual((await readDailyImageStats({ statsStore, eventsFile })).totals, { success: 0, failed: 1 });
+    assert.equal(lines.length, 2);
+    assert.deepEqual((await readDailyImageStats({ statsStore, eventsFile })).totals, { success: 0, failed: 2 });
     assert.equal(lines[0].event, "image_call");
     assert.equal(lines[0].rateLimited, true);
     assert.equal(lines[0].status, 429);
@@ -640,7 +665,7 @@ test("executeWebImageGeneration stops rotating once maxTotalMs budget is exhaust
         return { ok: false, http_status: 502, error_code: "upstream_error", error: "transient glitch" };
       },
     }),
-    (err) => err.status === 409 && err.code === "result_unknown",
+    (err) => err.status === 502,
   );
   assert.equal(calls, 1);
 });
@@ -763,16 +788,22 @@ test("poolFetch records one denial and gates the next user request", async () =>
     preferredSlot: slotA,
     statsStore: store,
     runWorker: async (payload) => {
-      assert.equal(payload.access_token, accA.accessToken);
-      return { ok: false, http_status: 429, error_code: "rate_limited", retry_after: 1200 };
+      if (payload.access_token === accA.accessToken) {
+        return { ok: false, http_status: 429, error_code: "rate_limited", retry_after: 1200 };
+      }
+      return {
+        ok: true,
+        created: 1731150000,
+        data: [{ b64_json: Buffer.from("png1").toString("base64"), media_type: "image/png" }],
+      };
     },
   });
-  assert.ok(firstRes.status >= 400);
+  assert.equal(firstRes.status, 200);
   const sAfterFirst = summarizePoolStats([accA, accB], await readPoolStats({ statsStore: store }));
   assert.equal(sAfterFirst.quotaStats.limited, 1);
   assert.equal(sAfterFirst.quotaStats.active, 1);
-  assert.equal(sAfterFirst.quotaStats.totalQuota, 5);
-  assert.equal(sAfterFirst.quotaStats.totalSuccess, 0);
+  assert.equal(sAfterFirst.quotaStats.totalQuota, 4);
+  assert.equal(sAfterFirst.quotaStats.totalSuccess, 1);
   assert.equal(sAfterFirst.quotaStats.totalFail, 1);
 
   // Call 2: even if preferredSlot points to rate-limited A, non-limited B is tried FIRST!
@@ -796,12 +827,12 @@ test("poolFetch records one denial and gates the next user request", async () =>
   assert.equal(secondRes.status, 200);
   assert.deepEqual(callOrder, [accB.accessToken]);
   const sAfterSecond = summarizePoolStats([accA, accB], await readPoolStats({ statsStore: store }));
-  assert.equal(sAfterSecond.quotaStats.totalQuota, 4);
-  assert.equal(sAfterSecond.quotaStats.totalSuccess, 1);
+  assert.equal(sAfterSecond.quotaStats.totalQuota, 3);
+  assert.equal(sAfterSecond.quotaStats.totalSuccess, 2);
 });
 
 
-test("non-429 auth and 504 timeout failures trigger cooldown and deprioritization, preserved across concurrent success", async () => {
+test("non-429 auth and 504 timeout failures trigger brief cooldown and deprioritization, cleared on success", async () => {
   const store = createInMemoryStatsStore();
   const badAuth = { email: "badauth@example.com", password: "p", totp: seed, accessToken: jwt(3600, "badauth@example.com") };
   const flaky = { email: "flaky@example.com", password: "p", totp: seed, accessToken: jwt(3600, "flaky@example.com") };
@@ -817,9 +848,9 @@ test("non-429 auth and 504 timeout failures trigger cooldown and deprioritizatio
   );
 
   let stats = await readPoolStats({ statsStore: store });
-  assert.equal(isAccountCoolingDown(badAuth.email, stats), false);
   assert.equal(isAccountCoolingDown(flaky.email, stats), true);
-  assert.equal(isAccountUnavailable(badAuth.email, stats), true);
+  assert.equal(stats.accounts[accountSlotTag(badAuth.email)].consecutiveFails, 1);
+  assert.equal(isAccountUnavailable(badAuth.email, stats), false);
   assert.equal(isAccountUnavailable(healthy.email, stats), false);
 
   const ordered = rotateAccountsForTest([badAuth, flaky, healthy], stats, {
@@ -828,11 +859,11 @@ test("non-429 auth and 504 timeout failures trigger cooldown and deprioritizatio
   });
   assert.equal(ordered[0].email, healthy.email);
 
-  // A concurrent success must preserve the active cooldown.
+  // A subsequent success clears active cooldown and resets consecutive fails.
   await recordImageCall({ email: flaky.email, success: true, count: 1 }, { statsStore: store });
   stats = await readPoolStats({ statsStore: store });
-  assert.equal(isAccountCoolingDown(flaky.email, stats), true);
-  assert.equal(stats.accounts[accountSlotTag(flaky.email)].consecutiveFails, 1);
+  assert.equal(isAccountCoolingDown(flaky.email, stats), false);
+  assert.equal(stats.accounts[accountSlotTag(flaky.email)].consecutiveFails, 0);
 });
 
 test("poolFetch tracks in-flight slots and passes bounded poll_timeout_secs", async () => {
@@ -859,8 +890,8 @@ test("poolFetch tracks in-flight slots and passes bounded poll_timeout_secs", as
   assert.equal(inFlightDuringCall, 1);
   assert.equal(getInFlightImageCount(accA.email), 0);
   assert.equal(getInFlightImageCount(accB.email), 0);
-  assert.ok(seen[0].poll_timeout_secs >= 60 && seen[0].poll_timeout_secs <= 95);
-  assert.ok(seen[0].timeout > 0 && seen[0].timeout <= 125_000);
+  assert.ok(seen[0].poll_timeout_secs >= 60 && seen[0].poll_timeout_secs <= 150);
+  assert.ok(seen[0].timeout > 0 && seen[0].timeout <= 185_000);
 });
 
 test("createPythonWorkerPool reuses persistent Python worker processes and enforces maxWorkers", {
