@@ -7,6 +7,7 @@
   <title>GPT号池 · 多账号批量导入与管理</title>
   <link rel="stylesheet" href="assets/style.css">
   <script src="assets/app.js" defer></script>
+  <script src="assets/diagnostics.js" defer></script>
 </head>
 <body data-entry="__GPTFREE_ENTRY_MODE__">
   <div class="shell">
@@ -24,9 +25,18 @@
         <h1>批量导入与号池管理</h1>
         <p>选择 TXT 文件或直接粘贴多行账号进入下方编辑框，可随时编辑修正格式异常行；所有入池账号会自动分别同步到 Magpie Providers 供多账号轮询与故障转移。</p>
       </section>
+      <details class="panel">
+        <summary>检查运行环境</summary>
+        <label><input type="checkbox" id="diagnosticNetwork"> 同时检查上游网络连通性</label>
+        <button type="button" class="btn secondary small" id="runDiagnostics">开始检查</button>
+        <button type="button" class="btn secondary small" id="copyDiagnostics" disabled>复制诊断结果</button>
+        <pre id="diagnosticResults" role="status"></pre>
+        <span id="diagnosticCopyStatus" role="status"></span>
+      </details>
       <div class="tabs" role="tablist" aria-label="功能">
         <button type="button" role="tab" class="tab active" aria-selected="true" data-tab="import">批量导入</button>
         <button type="button" role="tab" class="tab" aria-selected="false" data-tab="pool">我的账号池 <span id="poolCount" class="count">—</span></button>
+        <button type="button" role="tab" class="tab" aria-selected="false" data-tab="tasks">任务记录</button>
         <button type="button" role="tab" class="tab" aria-selected="false" data-tab="stats">额度统计</button>
         <button type="button" role="tab" class="tab" aria-selected="false" data-tab="policy">轮转策略与日志</button>
       </div>
@@ -154,6 +164,12 @@
         <div id="poolList" class="pool-list"></div>
       </section>
 
+      <section id="tasksPanel" class="panel hidden" role="tabpanel">
+        <div class="section-head"><h2>任务记录</h2><button type="button" id="refreshTasks">刷新</button></div>
+        <p>任务记录保留 7 天。图片暂存 24 小时，总容量 256 MiB，超额时优先清理最早结束的任务。补做输入保留 30 分钟。</p>
+        <p id="taskAggregate" aria-live="polite"></p>
+        <div id="taskRows" aria-live="polite"></div>
+      </section>
       <section id="statsPanel" class="panel hidden" role="tabpanel">
         <div class="section-head">
           <h2>生图额度统计</h2>
@@ -201,6 +217,44 @@
           </article>
         </div>
         <div id="statsHint" class="stats-hint hidden" role="status"></div>
+        <section class="daily-stats" aria-labelledby="dailyTitle">
+          <div class="section-head">
+            <div>
+              <h2 id="dailyTitle">每日生图</h2>
+              <p class="muted tiny daily-caption">北京时间 · 按生图和改图的调用结果统计</p>
+            </div>
+            <label class="daily-range" for="dailyRange">统计范围
+              <select id="dailyRange" class="log-limit">
+                <option value="7">最近 7 天</option>
+                <option value="14" selected>最近 14 天</option>
+                <option value="30">最近 30 天</option>
+              </select>
+            </label>
+          </div>
+          <p id="dailyStatus" class="muted tiny" role="status">正在读取每日统计…</p>
+          <div id="dailyContent" class="hidden">
+            <div class="daily-legend" aria-label="范围内调用合计">
+              <span><i class="daily-success" aria-hidden="true"></i>成功 <strong id="dailySuccess"></strong> 次</span>
+              <span><i class="daily-failed" aria-hidden="true"></i>失败 <strong id="dailyFailed"></strong> 次</span>
+            </div>
+            <div class="daily-plot">
+              <div id="dailyAxis" class="daily-axis" aria-hidden="true"></div>
+              <div id="dailyViewport" class="daily-viewport">
+                <div id="dailyChart" class="daily-chart" role="group" aria-label="每日生图成功和失败柱状图"></div>
+              </div>
+            </div>
+            <p id="dailyPoint" class="daily-point" aria-live="polite"></p>
+            <details class="daily-details">
+              <summary>查看每日数据</summary>
+              <div class="table-wrap daily-table">
+                <table aria-label="每日生图数据">
+                  <thead><tr><th scope="col">日期</th><th scope="col">成功（次）</th><th scope="col">失败（次）</th></tr></thead>
+                  <tbody id="dailyRows"></tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </section>
         <div class="section-head with-top">
           <h2>账号额度明细</h2>
           <div class="stats-table-tools">

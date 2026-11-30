@@ -333,66 +333,31 @@
     return Number.isNaN(d.getTime()) ? "" : prefix + d.toLocaleString();
   }
   function accountQuotaStatus(account) {
-    return account.quotaStatus || (typeof account.imageQuota === "number"
-      ? (account.imageQuota === 0 ? "limited" : "available")
-      : (account.quotaError ? "error" : "unchecked"));
+    return account.quotaStatus || "unchecked";
   }
   function quotaBadgeInfo(account) {
-    const status = accountQuotaStatus(account);
-    if (status === "available") {
-      return {
-        cls: "good",
-        pillText: "生图额度：" + account.imageQuota,
-        statusLabel: "可用",
-        quotaCell: String(account.imageQuota),
-        title: account.quotaCheckedAt ? formatTime(account.quotaCheckedAt, "检测于 ") : "上游返回的剩余生图额度",
-      };
-    }
-    if (status === "limited") {
-      return {
-        cls: "bad",
-        pillText: account.cooldownExpired ? "冷却到期 · 待检测 (0)" : "已限流 · 剩余 0",
-        statusLabel: account.cooldownExpired ? "待复检" : "限流中",
-        quotaCell: "0",
-        title: account.quotaResetAt ? formatTime(account.quotaResetAt, "预计恢复 ") : "上游返回剩余额度为 0",
-      };
-    }
-    if (status === "needs_renew") {
-      return {
-        cls: "warn",
-        pillText: typeof account.imageQuota === "number"
-          ? "生图额度：" + account.imageQuota + "（需续期）"
-          : "生图额度：需先续期",
-        statusLabel: "需续期",
-        quotaCell: typeof account.imageQuota === "number" ? String(account.imageQuota) : "—",
-        title: "Token 已过期，需重新授权后再检测生图额度",
-      };
-    }
-    if (status === "unavailable") {
-      return {
-        cls: "bad",
-        pillText: "无可用 Token",
-        statusLabel: "不可用",
-        quotaCell: "—",
-        title: "缺失或异常 Token，请检测/刷新授权",
-      };
-    }
-    if (status === "error") {
-      return {
-        cls: "warn",
-        pillText: "额度查询失败",
-        statusLabel: "查询失败",
-        quotaCell: "失败",
-        title: account.quotaError || "查询 ChatGPT Web 生图额度失败",
-      };
-    }
-    return {
-      cls: "neutral",
-      pillText: "生图额度：待检测",
-      statusLabel: "待检测",
-      quotaCell: "待检测",
-      title: "尚未向 chatgpt.com 查询生图额度，点击检测/刷新获取真实额度",
+    const labels = {
+      available: "可提交", available_unknown: "可提交 · 额度未知", limited: "额度已用尽",
+      recheck: "待复查", cooldown: "网络冷却中", needs_renew: "需网页授权",
+      unchecked: "缺少生图能力验证", error: "查询失败",
     };
+    const statusLabel = labels[account.state] || "待检测";
+    const details = [statusLabel];
+    if (account.quotaOmitted) details.push("上游未提供");
+    if (account.observedRemaining != null) {
+      details.push(`上次实测 ${account.observedRemaining} ${formatTime(account.lastConfirmedAt)}`);
+    }
+    if (account.estimatedRemaining != null && account.estimatedRemaining !== account.observedRemaining) {
+      details.push(`本机估算 ${account.estimatedRemaining}`);
+    }
+    if (account.quotaError) details.push("查询失败");
+    if (account.quotaResetAt) details.push(formatTime(account.quotaResetAt, "上游重置 "));
+    if (account.nextCheckAt && account.nextCheckAt !== account.quotaResetAt) {
+      details.push(formatTime(account.nextCheckAt, "计划复查 "));
+    }
+    const title = details.join(" · ");
+    return { cls: account.canGenerate ? "good" : "warn", pillText: title, statusLabel,
+      quotaCell: title, title };
   }
   function setPoolBusyState(next) {
     poolBusy = next;
@@ -416,7 +381,7 @@
       for (const item of res.results || []) {
         if (quotaOnly) {
           if (item.quotaOk) {
-            rowMessages.set(item.id, "最新生图额度：剩余 " + (item.imageQuota ?? 0));
+            rowMessages.set(item.id, "最新生图额度：剩余 " + (item.imageQuota ?? "上游未提供"));
           } else {
             rowMessages.set(item.id, "额度查询失败：" + (item.quotaError || item.reason || "请检查代理或网络"));
           }
@@ -424,7 +389,7 @@
           rowMessages.set(
             item.id,
             item.quotaOk === true
-              ? "上次检测：Token 有效 · 生图额度 " + (item.imageQuota ?? 0)
+              ? "上次检测：Token 有效 · 生图额度 " + (item.imageQuota ?? "上游未提供")
               : item.quotaOk === false
                 ? "Token 有效 · 额度查询失败：" + (item.quotaError || "请检查代理")
                 : "上次检测：有效可用",
@@ -433,7 +398,7 @@
           rowMessages.set(
             item.id,
             item.quotaOk === true
-              ? "已续期 Token · 生图额度 " + (item.imageQuota ?? 0)
+              ? "已续期 Token · 生图额度 " + (item.imageQuota ?? "上游未提供")
               : item.quotaOk === false
                 ? "已续期 Token · 额度查询失败：" + (item.quotaError || "请检查代理")
                 : "上次刷新：已重新授权并更新 Token",
@@ -588,11 +553,7 @@
       : String(totalQuota);
     $("statTotalSuccess").textContent = String(totalSuccess);
     $("statTotalFail").textContent = String(totalFail);
-    $("statQuotaNote").textContent = uncheckedAccounts > 0
-      ? `尚有 ${uncheckedAccounts} 个账号未检测额度`
-      : erroredAccounts > 0
-        ? `其中 ${erroredAccounts} 个账号额度查询失败`
-        : "从上游状态接口读取";
+    $("statQuotaNote").textContent = `已知可用合计 ${totalQuota} · 额度未知 ${qs.unknown ?? 0} 个（可提交 ${qs.availableUnknown ?? 0} 个）`;
     $("statsMeta").textContent = totalAccounts
       ? `共 ${totalAccounts} 个账号 · 可用 ${activeAccounts} · 限流 ${limitedAccounts} · 待检测 ${uncheckedAccounts}${erroredAccounts ? ` · 查询失败 ${erroredAccounts}` : ""}`
       : "号池暂无账号 · 请先在「批量导入」添加账号";
@@ -665,20 +626,6 @@
 
       const statusTd = el("td");
       statusTd.append(el("span", "pill " + q.cls, q.statusLabel));
-      if (q.statusLabel && (account.quotaStatus === "limited" || (!account.quotaStatus && account.imageQuota === 0)) && account.quotaResetAt) {
-        const resetMs = Date.parse(account.quotaResetAt);
-        let resetNote = formatTime(account.quotaResetAt, "预计恢复 ");
-        if (Number.isFinite(resetMs)) {
-          const diffMs = resetMs - Date.now();
-          if (diffMs > 0) {
-            const mins = Math.max(1, Math.ceil(diffMs / 60_000));
-            resetNote = `${formatTime(account.quotaResetAt, "恢复 ")} · 约 ${mins} 分钟后自动刷新`;
-          } else {
-            resetNote = "已到恢复时间 · 自动刷新中";
-          }
-        }
-        statusTd.append(el("div", "status-sub", resetNote));
-      }
       tr.append(statusTd);
 
       const quotaTd = el("td", "quota-num", q.quotaCell);
@@ -714,6 +661,7 @@
     }
     tbody.replaceChildren(...rows);
   }
+  let startWebOAuth;
   function renderPoolView(data) {
     $("poolCount").textContent = data.total;
     const summary = data.summary || { total: data.total, valid: 0, needsRenew: 0 };
@@ -752,11 +700,28 @@
       const badge = poolTokenBadges[account.tokenState] || (account.hasAccess
         ? poolTokenBadges.unexpired_unverified
         : poolTokenBadges.missing);
-      head.append(el("span", "pill " + badge.cls, badge.text));
+      head.append(el("span", "pill " + badge.cls, account.requiresAuthorization ? "重新授权" : badge.text));
       if (account.planType) {
         head.append(el("span", "pill plan", account.planType.toUpperCase()));
       }
       left.append(head);
+      if (account.channels) {
+        const labels = { codex: "Codex 对话", webText: "网页文本", webImage: "网页生图" };
+        const statuses = { pending: "待验证", verified: "已验证", rejected: "已拒绝" };
+        const details = el("details", "");
+        details.append(el("summary", "", "模型权限与来源"));
+        for (const [key, channel] of Object.entries(account.channels)) {
+          const checked = channel.checkedAt ? formatTime(channel.checkedAt, "检测于 ") : "";
+          details.append(el("div", "", [labels[key], statuses[channel.status], checked].filter(Boolean).join(" · ")));
+          if (channel.trial?.length) details.append(el("div", "", `手动试用（可能消耗生图额度）：${channel.trial.join(", ")}`));
+          if (channel.verified.length) details.append(el("small", "", channel.verified.join(", ")));
+          for (const [ids, label] of [[channel.unverified, "客户端别名"], [channel.available, "可用目录"], [channel.requestable, "可申请目录"]]) {
+            if (ids.length) details.append(el("div", "", `${label}（待验证）：${ids.join(", ")}`));
+          }
+        }
+        details.append(el("small", "", "手动发送文本或生图请求可能消耗相应额度。"));
+        left.append(details);
+      }
 
       const q = quotaBadgeInfo(account);
       const usagePart = (account.successCalls || account.failCalls)
@@ -810,10 +775,16 @@
         el("span", "switch-track", ""),
         el("span", "switch-label", "优先使用"),
       );
-      const refresh = el("button", "btn secondary small", "检测/刷新");
+      const refresh = el("button", "btn secondary small", account.state === "needs_renew" ? "网页授权" : "检测/刷新");
       refresh.type = "button";
       refresh.disabled = poolBusy;
       refresh.addEventListener("click", async () => {
+        if (account.state === "needs_renew") {
+          tab("import");
+          $("oauthCard")?.scrollIntoView({ behavior: "smooth" });
+          await startWebOAuth(account.id);
+          return;
+        }
         refresh.textContent = "处理中…";
         await refreshAccounts({ id: account.id, force: account.tokenState !== "unexpired_unverified" });
       });
@@ -881,7 +852,7 @@
     const now = Date.now();
     let delayMs = 20_000;
     for (const acc of limitedList) {
-      const resetMs = acc.quotaResetAt ? Date.parse(acc.quotaResetAt) : NaN;
+      const resetMs = Date.parse(acc.nextCheckAt);
       if (Number.isFinite(resetMs)) {
         const diff = resetMs <= now ? 10_000 : Math.min(20_000, Math.max(3_000, resetMs - now + 4_000));
         delayMs = Math.min(delayMs, diff);
@@ -903,7 +874,99 @@
       $("poolList").replaceChildren(el("p", "muted", "无法读取号池：" + err.message));
     }
   }
+  let dailyRequest = 0, renderedDailyRange = null, selectedDailyDate = null;
+  const dailyNumber = new Intl.NumberFormat("zh-CN");
+  const dailyTime = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+
+  function dailyPoint(row) {
+    if (row.success === null) return `${row.date} · 无历史记录`;
+    return `${row.date} · 成功 ${dailyNumber.format(row.success)} 次，失败 ${dailyNumber.format(row.failed)} 次`;
+  }
+  function renderDailyStats(data, range) {
+    const status = $("dailyStatus");
+    status.textContent = "";
+    hidden("dailyContent", !data.coverageFrom);
+    if (!data.coverageFrom) {
+      status.textContent = "暂无历史记录。这里会显示生图和改图的执行结果。";
+      renderedDailyRange = null;
+      return;
+    }
+    const first = Date.parse(data.coverageFrom);
+    if (first > Date.parse(`${data.days[0].date}T00:00:00+08:00`)) {
+      status.textContent = `现有记录从 ${dailyTime.format(first)} 起，较早日期显示为「—」。`;
+    }
+    $("dailySuccess").textContent = dailyNumber.format(data.totals.success);
+    $("dailyFailed").textContent = dailyNumber.format(data.totals.failed);
+    const peak = Math.max(1, ...data.days.map(row => Math.max(row.success, row.failed)));
+    const magnitude = 10 ** Math.floor(Math.log10(Math.ceil(peak / 4)));
+    const step = [1, 2, 5, 10].map(factor => factor * magnitude).find(tick => tick * 4 >= peak);
+    const scale = 4 * step;
+    $("dailyAxis").replaceChildren(...[4, 3, 2, 1, 0].map(tick => el("span", "", dailyNumber.format(tick * step))));
+    const viewport = $("dailyViewport");
+    const scroll = viewport.scrollLeft;
+    const chart = $("dailyChart");
+    const focus = chart.contains(document.activeElement) ? document.activeElement : null;
+    if (!data.days.some(row => row.date === selectedDailyDate)) selectedDailyDate = data.days.at(-1).date;
+    function select(button, row) {
+      selectedDailyDate = row.date;
+      for (const day of chart.children) day.setAttribute("aria-pressed", String(day === button));
+      $("dailyPoint").textContent = dailyPoint(row);
+    }
+    const columns = data.days.map(row => {
+      const button = el("button", "daily-day");
+      button.type = "button";
+      button.dataset.date = row.date;
+      button.title = dailyPoint(row);
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed", "false");
+      const bars = el("span", "daily-bars");
+      bars.setAttribute("aria-hidden", "true");
+      if (row.success === null) bars.append(el("span", "daily-missing", "—"));
+      else for (const [className, count] of [["daily-success", row.success], ["daily-failed", row.failed]]) {
+        const bar = el("span", className);
+        bar.style.height = `${100 * count / scale}%`;
+        bars.append(bar);
+      }
+      button.append(bars, el("span", "daily-date", row.date.slice(5).replace("-", "/")));
+      button.addEventListener("click", () => select(button, row));
+      button.addEventListener("focus", () => select(button, row));
+      return button;
+    });
+    chart.replaceChildren(...columns);
+    const chosen = data.days.findIndex(row => row.date === selectedDailyDate);
+    select(columns[chosen], data.days[chosen]);
+    viewport.scrollLeft = renderedDailyRange === range ? scroll : viewport.scrollWidth;
+    if (focus) columns.find(node => node.dataset.date === focus.dataset.date)?.focus({ preventScroll: true });
+    renderedDailyRange = range;
+    $("dailyRows").replaceChildren(...data.days.map(row => {
+      const tr = el("tr");
+      const date = el("th", "", row.date);
+      date.scope = "row";
+      tr.append(date, ...[row.success, row.failed].map(count => el("td", "", count === null ? "—" : dailyNumber.format(count))));
+      return tr;
+    }));
+  }
+  async function loadDailyStats() {
+    const range = $("dailyRange").value;
+    const request = ++dailyRequest;
+    if (range !== renderedDailyRange) {
+      $("dailyStatus").textContent = "正在读取每日统计…";
+      hidden("dailyContent", true);
+    }
+    try {
+      const data = await api(`stats/daily?days=${range}`);
+      if (request === dailyRequest) renderDailyStats(data, range);
+    } catch (error) {
+      if (request !== dailyRequest) return;
+      renderedDailyRange = null;
+      hidden("dailyContent", true);
+      $("dailyStatus").textContent = "无法读取每日统计。" + error.message;
+    }
+  }
   async function loadStats() {
+    void loadDailyStats();
     try {
       const data = await api("stats");
       renderStatsView(data);
@@ -922,6 +985,170 @@
       $("statsMeta").textContent = "无法读取额度统计：" + err.message;
     }
   }
+  const taskLabels = { chat: "聊天", image: "出图", edit: "改图", running: "处理中", queued: "排队中", complete: "完成", success: "成功", partial: "部分完成", failed: "失败", unknown: "结果待确认", cancelled: "已取消", blocked: "内容政策拒绝", stored: "已暂存", cleaned: "已清理", never: "未暂存", unreadable: "文件不可读", write_failed: "暂存失败" };
+  function readFileBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("无法读取文件"));
+      reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+      reader.readAsDataURL(file);
+    });
+  }
+  function showCopyable(parent, text, label) {
+    const field = el("textarea");
+    field.readOnly = true; field.value = text; field.setAttribute("aria-label", label);
+    parent.append(el("p", "muted", label), field);
+    field.focus(); field.select();
+  }
+  function saveThroughMagpie(png, name) {
+    const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    return new Promise((resolve, reject) => {
+      function finish(error) {
+        clearTimeout(timer); window.removeEventListener("message", answer);
+        if (error) reject(Error("宿主保存未完成")); else resolve();
+      }
+      function answer(event) {
+        const m = event.data;
+        if (event.source === parent && m?.magpie === 1 && m.id === id) finish(m.error);
+      }
+      const timer = setTimeout(() => finish(true), 8000);
+      window.addEventListener("message", answer);
+      parent.postMessage({ magpie: 1, id, method: "image.save", params: { png, name } }, "*");
+    });
+  }
+  let closeTaskPreview;
+  function previewTaskImage(row, blob) {
+    closeTaskPreview?.();
+    const box = el("div"), image = el("img"), url = URL.createObjectURL(blob);
+    image.src = url;
+    image.alt = "可另存的原图";
+    image.style.maxWidth = "min(100%, 420px)"; image.style.maxHeight = "240px";
+    box.append(image, el("p", "muted", "右键或长按原图以保存。预览保留 2 分钟。")); row.append(box);
+    const timer = setTimeout(close, 120000);
+    function close() {
+      clearTimeout(timer); box.remove(); URL.revokeObjectURL(url); closeTaskPreview = undefined;
+    }
+    closeTaskPreview = close;
+  }
+  async function saveTaskImage(path, name, row) {
+    const res = await fetch("api/" + path + "/file", { headers: { "X-GPTFree-Session": session }, cache: "no-store", credentials: "omit" });
+    if (!res.ok) throw Error("本地文件不可用");
+    const blob = await res.blob();
+    if (window !== parent || self.origin === "null") {
+      if (window !== parent && blob.type === "image/png" && blob.size <= 16 * 1024 ** 2) {
+        try { await saveThroughMagpie(blob, name); notice("已交给 Magpie 保存"); return; } catch {}
+      }
+      previewTaskImage(row, blob);
+      return;
+    }
+    const link = el("a"); link.href = URL.createObjectURL(blob); link.download = name + "." + blob.type.split("/")[1];
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+  function taskButton(parent, label, action) {
+    const button = el("button", "", label);
+    button.type = "button";
+    button.onclick = async () => {
+      button.disabled = true;
+      try { await action(); } catch (err) { notice(err.message, true); }
+      finally { button.disabled = false; }
+    };
+    parent.append(button);
+  }
+  function restoreForm(parent, path, task) {
+    const prompt = el("textarea"), label = el("label", "", "原提示词");
+    label.append(prompt); parent.append(label);
+    const pickers = {};
+    if (task.kind === "edit") for (const [field, title] of [["images", "原图片（按原顺序）"], ["masks", "原蒙版（如有，按原顺序）"]]) {
+      const picker = el("input"), label = el("label", "", title);
+      picker.type = "file"; picker.multiple = true; picker.accept = "image/*";
+      label.append(picker); parent.append(label); pickers[field] = picker;
+    }
+    taskButton(parent, "核对原输入", async () => {
+      const input = { prompt: prompt.value, images: [], masks: [] };
+      let chars = 0;
+      for (const picker of Object.values(pickers)) {
+        if (picker.files.length > 8) throw Error("每组最多选择 8 个文件");
+        for (const f of picker.files) {
+          if (f.size > 10 * 1024 ** 2) throw Error("单个文件不能超过 10 MiB");
+          chars += 4 * Math.ceil(f.size / 3);
+        }
+      }
+      if (chars > 32 * 1024 ** 2) throw Error("输入超过 32 MiB 请求限制");
+      for (const [field, picker] of Object.entries(pickers)) for (const f of picker.files) {
+        input[field].push({ filename: f.name, mime_type: f.type, b64: await readFileBase64(f) });
+      }
+      await api(path + "/inputs", { revision: task.revision, input }); await loadTasks();
+    });
+  }
+  async function loadTasks() {
+    const host = $("taskRows");
+    try {
+      const { tasks, aggregate: a } = await api("tasks");
+      const rate = (count, total) => total ? `${(100 * count / total).toFixed(1)}%（${count}/${total}）` : "暂无样本";
+      $("taskAggregate").textContent = `近 ${a.windowDays} 天图片任务 ${a.samples} 个（另有 ${a.cancelled} 个已取消）· 完整交付率 ${rate(a.complete, a.samples)} · 图片交付率 ${rate(a.delivered, a.images)} · 结果待确认：有回执 ${a.withReceipt} 项，无回执 ${a.withoutReceipt} 项 · 已找回 ${a.recovered} 项 · 排队 P95 ${a.queueP95Ms == null ? "暂无样本" : `${a.queueP95Ms} ms（${a.queueSamples} 项）`}`;
+      closeTaskPreview?.();
+      host.replaceChildren();
+      if (!tasks.length) host.textContent = "暂无任务";
+      for (const t of tasks) {
+        const row = el("details"), route = "tasks/" + t.id;
+        row.append(el("summary", "", `${new Date(t.started).toLocaleString()} · ${taskLabels[t.kind]} · ${taskLabels[t.status]} ${t.completed}/${t.requested} · ${(t.elapsedMs / 1000).toFixed(1)} 秒`));
+        if (t.reason) row.append(el("p", "", t.reason));
+        for (const i of t.items) {
+          const line = el("div"), path = route + "/items/" + i.index;
+          const parts = [`第 ${i.index + 1} 项`, taskLabels[i.state], taskLabels[i.storage], i.reason];
+          if (i.recovered) parts.push("已从原对话找回");
+          const info = i.inspection;
+          if (info) parts.push(`实际尺寸 ${info.width ?? "?"} × ${info.height ?? "?"}`, info.actualFormat?.toUpperCase() || "格式未验证",
+            info.hasTransparentPixels == null ? "透明像素未验证" : info.hasTransparentPixels ? "有透明像素" : "无透明像素",
+            info.frameCount == null ? "帧数未验证" : `${info.frameCount} 帧`, ...info.warnings);
+          for (const [k, label] of [["queueMs", "排队"], ["upstreamMs", "等待上游"], ["downloadMs", "取回"]]) {
+            if (i[k] != null) parts.push(`${label} ${i[k]} ms`);
+          }
+          line.append(el("p", "", parts.filter(Boolean).join(" · ")));
+          const download = () => saveTaskImage(path, t.id + "-" + (i.index + 1), line);
+          if (i.download) taskButton(line, "下载", download);
+          else if (i.recover) taskButton(line, "查找原结果", async () => {
+            const result = await api(path + "/recover", { revision: t.revision });
+            if (result.file) return download();
+            showCopyable(line, result.url, "在原授权账号的浏览器中打开此对话");
+            if (i.canAttach && !line.querySelector(".recovered-file")) {
+              const picker = el("input", "recovered-file");
+              picker.type = "file"; picker.accept = "image/png,image/jpeg,image/gif,image/webp";
+              const label = el("label", "", "选择从原对话下载的图片");
+              label.append(picker); line.append(label);
+              taskButton(line, "保存到本任务", async () => {
+                const file = picker.files[0];
+                if (!file || file.size === 0 || file.size > 16 * 1024 ** 2) throw new Error("请选择一张 16 MiB 以内的图片");
+                await api(path + "/recovered-file", { revision: t.revision, b64: await readFileBase64(file) });
+                await loadTasks();
+              });
+            }
+          });
+          if (i.retry) taskButton(line, "补做这一张", async () => { await api(path + "/retry", { revision: t.revision }); await loadTasks(); });
+          if (i.needsInput) restoreForm(line, path, t);
+          row.append(line);
+        }
+        if (t.canClean) {
+          let confirmed = false;
+          const clean = el("button", "", "清理任务内容"); clean.type = "button";
+          clean.onclick = async () => {
+            if (!confirmed) { confirmed = true; clean.textContent = "确认清除图片、回执和补做输入"; return; }
+            clean.disabled = true;
+            try { await api(route + "/cleanup", { revision: t.revision }); await loadTasks(); }
+            catch (err) { notice(err.message, true); clean.disabled = false; }
+          };
+          row.append(clean);
+        }
+        taskButton(row, "复制脱敏诊断", async () => {
+          const text = JSON.stringify(await api(route + "/export"), null, 2);
+          try { await navigator.clipboard.writeText(text); notice("诊断已复制"); }
+          catch { showCopyable(row, text, "选中后复制脱敏诊断"); }
+        });
+        host.append(row);
+      }
+    } catch (err) { host.textContent = err.message; }
+  }
   function tab(next) {
     activeTab = next;
     document.querySelectorAll(".tab").forEach((button) => {
@@ -931,6 +1158,8 @@
     });
     hidden("importPanel", next !== "import");
     hidden("poolPanel", next !== "pool");
+    hidden("tasksPanel", next !== "tasks");
+    if (next === "tasks") loadTasks();
     hidden("statsPanel", next !== "stats");
     hidden("policyPanel", next !== "policy");
     if (next === "pool") loadPool();
@@ -972,6 +1201,12 @@
     if (!settings.sweep.enabled) parts.push("已关闭定时巡检");
     else if (settings.sweep.intervalMinutes === 0) parts.push("只在插件启动时跑一次");
     else parts.push(`每 ${settings.sweep.intervalMinutes} 分钟检查一次`);
+    const scheduler = sweep?.scheduler;
+    if (scheduler) {
+      const lag = Math.max(scheduler.oldestSweepWaitMs, scheduler.maxSweepWaitMs);
+      parts.push(`进程 ${scheduler.liveCount}/${scheduler.maxWorkers}，排队 ${scheduler.waitingCount}`);
+      parts.push(`巡检最长等待 ${Math.ceil(lag / 1000)} 秒，上次观测 ${new Date(scheduler.observedAtMs).toLocaleTimeString()}`);
+    }
     parts.push(`跳过 ${settings.sweep.staleAfterMinutes} 分钟内已检测过的账号`);
     return parts.join(" · ");
   }
@@ -1131,6 +1366,7 @@
   function setup() {
     // Always shown INSIDE Magpie's plugin frame. Choosing a file loads its
     // contents directly into #pasteAccounts so errors can be edited in place.
+    $("refreshTasks").addEventListener("click", loadTasks);
     document.querySelectorAll(".tab").forEach((button) =>
       button.addEventListener("click", () => tab(button.dataset.tab)));
     $("goImport").addEventListener("click", () => {
@@ -1219,6 +1455,7 @@
     $("refreshLimitedQuota")?.addEventListener("click", () => refreshAccounts({ limitedOnly: true, quotaOnly: true }));
     $("refreshStatsQuota")?.addEventListener("click", () => refreshAccounts({ all: true, quotaOnly: true }));
     $("reloadStats")?.addEventListener("click", loadStats);
+    $("dailyRange").addEventListener("change", loadDailyStats);
     const toggleStatsQuotaSort = () => {
       statsQuotaSort = statsQuotaSort === "desc" ? "asc" : statsQuotaSort === "asc" ? "none" : "desc";
       if (lastStatsData) renderStatsView(lastStatsData);
@@ -1294,7 +1531,7 @@
         const planSeg = st.planType ? ` · ${String(st.planType).toUpperCase()}` : "";
         const quotaSeg = typeof st.imageQuota === "number"
           ? ` · 剩余生图额度 ${st.imageQuota}`
-          : (st.quotaChecked ? " · 额度已同步" : "");
+          : (st.quotaChecked ? " · 上游未提供额度" : "");
         const msg = `✓ 网页授权成功：${st.accountLabel || "新账号"}${planSeg}${quotaSeg}，已入池并同步到 Providers`;
         showOAuthResult("ok", msg, true);
         if (st.id !== lastDoneOAuthId) {
@@ -1318,13 +1555,13 @@
         renderOAuthState(st);
       } catch {}
     }
-    async function startWebOAuth() {
+    startWebOAuth = async (accountId) => {
       const btn = $("oauthStart");
       if (btn) { btn.disabled = true; btn.textContent = "正在生成…"; }
       hidden("oauthResult", true);
       try {
         const proxy = ($("proxyInput")?.value || $("poolProxyInput")?.value || "").trim();
-        const st = await api("oauth/start", { proxy });
+        const st = await api("oauth/start", { proxy, ...(typeof accountId === "string" ? { id: accountId } : {}) });
         renderOAuthState(st);
         stopOAuthPoll();
         oauthPollTimer = setInterval(() => { void pollOAuthStatus(); }, 1200);
@@ -1334,7 +1571,7 @@
         showOAuthResult("fail", "无法生成授权链接：" + err.message, false);
         notice("无法生成授权链接：" + err.message, true);
       }
-    }
+    };
     $("oauthStart")?.addEventListener("click", startWebOAuth);
     $("oauthViewPool")?.addEventListener("click", () => {
       tab("pool");

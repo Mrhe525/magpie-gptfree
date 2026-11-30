@@ -184,6 +184,34 @@ td:first-child { font-variant-numeric: tabular-nums; color: var(--muted) }
 .quota-num { font-weight: 700; font-variant-numeric: tabular-nums }
 .stats-empty { text-align: center; color: var(--muted); padding: 26px 12px }
 
+.daily-stats { margin-top: 22px; padding: 17px 18px 13px; border: 1px solid var(--line); border-radius: 13px }
+.daily-stats .section-head { margin-bottom: 8px }
+.daily-caption { margin: 2px 0 0 }
+.daily-range { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted) }
+#dailyStatus { margin: 0 0 10px }
+#dailyStatus:empty { display: none }
+.daily-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 11px 0 15px; font-size: 12px; font-variant-numeric: tabular-nums }
+.daily-legend > span { display: inline-flex; align-items: center; gap: 5px }
+.daily-legend i { width: 11px; height: 11px; border-radius: 3px }
+.daily-success { background: var(--good) }
+.daily-failed { background: repeating-linear-gradient(135deg, var(--bad) 0 3px, color-mix(in srgb, var(--bad) 68%, var(--card)) 3px 5px) }
+.daily-plot { --daily-plot-height: 142px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px }
+.daily-axis { height: var(--daily-plot-height); display: flex; flex-direction: column; justify-content: space-between; text-align: right; transform: translateY(-5px); font-size: 10px; line-height: 1; color: var(--muted); font-variant-numeric: tabular-nums }
+.daily-viewport { min-width: 0; overflow: auto; padding-bottom: 3px }
+.daily-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(45px, 1fr) }
+.daily-day { display: grid; grid-template-rows: var(--daily-plot-height) auto; padding: 0; background: none; border: 0; color: var(--muted); text-align: center }
+.daily-day:focus-visible { outline-offset: -2px }
+.daily-day:hover, .daily-day[aria-pressed="true"] { color: var(--text); background-color: var(--accent-weak) }
+.daily-bars { display: flex; align-items: flex-end; justify-content: center; gap: 3px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 25%) }
+.daily-bars > .daily-success, .daily-bars > .daily-failed { width: min(30%, 22px); border-radius: 3px 3px 0 0 }
+.daily-missing { align-self: center; font-size: 11px }
+.daily-date { padding-top: 4px; padding-bottom: 2px; font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums }
+.daily-point { margin: 7px 0 8px; color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums }
+.daily-details { font-size: 12px }
+.daily-details summary { width: fit-content; cursor: pointer; color: var(--accent) }
+.daily-table { max-height: 250px; margin-top: 8px; font-variant-numeric: tabular-nums }
+.daily-table th[scope="row"] { text-align: left; font-weight: 500 }
+
 .empty { text-align: center; padding: 40px 24px; color: var(--muted); font-size: 13px }
 .notice { border: 1px solid var(--line); border-radius: 9px; background: var(--accent-weak); color: var(--text); font-size: 12px; padding: 11px 14px; margin-top: 16px }
 .notice.error { color: var(--bad); background: var(--bad-bg); border-color: var(--bad) }
