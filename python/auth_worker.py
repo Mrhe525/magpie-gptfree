@@ -91,6 +91,24 @@ def resolve_proxy(custom_proxy: str = "") -> str:
     return ""
 
 
+def _extract_auth_error_code(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+        code = str(err.get("code") or "").strip().lower()
+        msg = str(err.get("message") or "").lower()
+        if code == "account_deactivated" or "deleted or deactivated" in msg:
+            return "account_deactivated"
+    elif "account_deactivated" in raw_text.lower() or "deleted or deactivated" in raw_text.lower():
+        return "account_deactivated"
+    return ""
+
+
 def login_with_password_and_totp(email: str, password: str, totp_secret: str = "", proxy: str = "") -> dict:
     """
     Log in to OpenAI Platform OAuth via email, password, and optional TOTP 2FA.
@@ -144,7 +162,8 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
         return {"ok": False, "error": f"authorize_network_error: {str(e)}"}
 
     if resp.status_code not in (200, 302):
-        return {"ok": False, "error": f"authorize_failed_{resp.status_code}"}
+        code = _extract_auth_error_code(resp.text)
+        return {"ok": False, "error": code or f"authorize_failed_{resp.status_code}"}
 
     # 2. Password verify
     login_headers = {
@@ -183,7 +202,8 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
         return {"ok": False, "error": f"password_verify_network_error: {str(e)}"}
 
     if login_resp.status_code != 200:
-        return {"ok": False, "error": f"password_verify_failed_{login_resp.status_code}", "detail": login_resp.text}
+        code = _extract_auth_error_code(login_resp.text)
+        return {"ok": False, "error": code or f"password_verify_failed_{login_resp.status_code}", "detail": login_resp.text}
 
     login_data = login_resp.json() if login_resp.text else {}
     continue_url = str(login_data.get("continue_url") or "").strip()
@@ -243,7 +263,8 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
                 return {"ok": False, "error": f"mfa_verify_network_error: {str(e)}"}
 
             if mfa_resp.status_code != 200:
-                return {"ok": False, "error": f"mfa_verify_failed_{mfa_resp.status_code}", "detail": mfa_resp.text}
+                code = _extract_auth_error_code(mfa_resp.text)
+                return {"ok": False, "error": code or f"mfa_verify_failed_{mfa_resp.status_code}", "detail": mfa_resp.text}
 
             mfa_data = mfa_resp.json() if mfa_resp.text else {}
             mfa_continue_url = str(mfa_data.get("continue_url") or "").strip()
