@@ -642,3 +642,65 @@ test("GUI POST /api/accounts/refresh with limitedOnly refreshes only rate-limite
   }
 });
 
+test("GUI POST /api/accounts/cleanup-invalid removes only account_deactivated and preserves healthy/transient accounts", async () => {
+  const healthy = "healthy@example.com";
+  const banned = "banned@example.com";
+  const flaky = "flaky@example.com";
+  const recoverable = "recover@example.com";
+  const records = [
+    { email: healthy, accessToken: future(), totp: seed, password: "p1" },
+    { email: banned, accessToken: future(), totp: seed, password: "p2" },
+    { email: flaky, accessToken: future(), totp: seed, password: "p3" },
+    { email: recoverable, accessToken: future(), totp: seed, password: "p4" },
+  ];
+  const store = createInMemoryStatsStore();
+  await recordQuotaCheck({ email: healthy, quota: 12, hasImageLimit: true, planType: "free" }, { statsStore: store });
+  await recordQuotaCheck({ email: banned, error: "unauthorized", httpStatus: 401 }, { statsStore: store });
+  await recordQuotaCheck({ email: flaky, error: "unauthorized", httpStatus: 401 }, { statsStore: store });
+  await recordQuotaCheck({ email: recoverable, error: "unauthorized", httpStatus: 401 }, { statsStore: store });
+
+  const removedEmails = [];
+  const checkedEmails = [];
+  let syncCalls = 0;
+  const h = await harness({
+    poolRead: async () => records.slice(),
+    poolRemove: async (email) => {
+      removedEmails.push(email);
+      const idx = records.findIndex((r) => r.email === email);
+      if (idx >= 0) records.splice(idx, 1);
+    },
+    onPoolChange: async () => { syncCalls++; return { connected: true }; },
+    statsStore: store,
+    refreshAccount: async (row) => {
+      checkedEmails.push(row.email);
+      if (row.email === banned) {
+        return { ok: false, status: "failed", renewed: false, deactivated: true, reason: "账号已被 OpenAI 封禁/停用（account_deactivated）" };
+      }
+      if (row.email === flaky) {
+        return { ok: false, status: "failed", renewed: false, deactivated: false, reason: "网络超时" };
+      }
+      return { ok: true, status: "renewed", renewed: true };
+    },
+  });
+  try {
+    assert.ok(h.html.includes('id="cleanupInvalidPool"'));
+    assert.ok(h.html.includes('id="cleanupInvalidStats"'));
+
+    const res = await h.api("accounts/cleanup-invalid", {});
+    assert.equal(res.status, 200);
+    assert.equal(res.json.scope, "problematic");
+    assert.equal(res.json.checked, 3);
+    assert.equal(res.json.removed, 1);
+    assert.equal(res.json.recovered, 1);
+    assert.equal(res.json.kept, 1);
+    assert.deepEqual(removedEmails, [banned]);
+    assert.ok(!checkedEmails.includes(healthy));
+    assert.equal(syncCalls, 1);
+    assert.equal(records.length, 3);
+    assert.ok(!res.json.removedAccounts[0].email.includes("banned@example.com"));
+  } finally {
+    await h.close();
+  }
+});
+
+

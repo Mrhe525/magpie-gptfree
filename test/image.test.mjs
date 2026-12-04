@@ -771,6 +771,55 @@ test("probeAccountImageQuota & refreshPoolAccount report 401 without renewing an
   assert.equal(quotaOnlyRes.imageQuota, 11);
 });
 
+test("refreshPoolAccount and manual quota probe clear stale requiresAuthorization lock", async () => {
+  const acc = { email: "unlock@example.com", password: "p", totp: seed, accessToken: jwt(-60, "unlock@example.com") };
+  const freshToken = jwt(3600, "unlock@example.com");
+  const store = createInMemoryStatsStore();
+  await recordQuotaCheck({ email: acc.email, error: "unauthorized", httpStatus: 401 }, { statsStore: store });
+  assert.equal((await readPoolStats({ statsStore: store })).accounts[accountSlotTag(acc.email)].requiresAuthorization, true);
+
+  let workerCalls = 0;
+  const refreshed = await refreshPoolAccount(acc, {
+    includeQuota: true,
+    statsStore: store,
+    verify: async () => ({ accepted: false }),
+    reauthenticate: async (a) => ({ ...a, accessToken: freshToken }),
+    runWorker: async (payload) => {
+      workerCalls++;
+      assert.equal(payload.access_token, freshToken);
+      return { ok: true, quota: 25, restore_at: null, has_image_limit: true, plan_type: "free" };
+    },
+  });
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.renewed, true);
+  assert.equal(refreshed.quotaOk, true);
+  assert.equal(refreshed.imageQuota, 25);
+  assert.equal(workerCalls, 1);
+  assert.equal(deriveImageAvailability({ ...acc, accessToken: freshToken }, await readPoolStats({ statsStore: store })).state, "available");
+
+  // Re-lock with 401: background sweep skips worker, while manual probe tests upstream and unlocks.
+  await recordQuotaCheck({ email: acc.email, error: "unauthorized", httpStatus: 401 }, { statsStore: store });
+  let sweepCalls = 0;
+  const sweepRes = await probeAccountImageQuota({ ...acc, accessToken: freshToken }, {
+    source: "sweep",
+    statsStore: store,
+    runWorker: async () => { sweepCalls++; return { ok: true, quota: 20 }; },
+  });
+  assert.equal(sweepRes.ok, false);
+  assert.equal(sweepCalls, 0);
+
+  let manualCalls = 0;
+  const manualRes = await probeAccountImageQuota({ ...acc, accessToken: freshToken }, {
+    source: "manual",
+    statsStore: store,
+    runWorker: async () => { manualCalls++; return { ok: true, quota: 20, has_image_limit: true, plan_type: "free" }; },
+  });
+  assert.equal(manualRes.ok, true);
+  assert.equal(manualRes.imageQuota, 20);
+  assert.equal(manualCalls, 1);
+  assert.equal((await readPoolStats({ statsStore: store })).accounts[accountSlotTag(acc.email)].requiresAuthorization, false);
+});
+
 test("poolFetch records one denial and gates the next user request", async () => {
   const accA = { email: "slotA@example.com", password: "p", totp: seed, accessToken: jwt(3600, "slotA@example.com") };
   const accB = { email: "slotB@example.com", password: "p", totp: seed, accessToken: jwt(3600, "slotB@example.com") };
