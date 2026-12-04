@@ -150,6 +150,7 @@
           <h2>我的多账号池</h2>
           <div class="pool-actions">
             <button id="refreshAllPool" type="button" class="btn primary small">全部检测 / 刷新授权</button>
+            <button id="cleanupInvalidPool" type="button" class="btn secondary small" title="检测失效/封禁账号，仅自动移除 OpenAI 明确返回 account_deactivated 的废号">检测清理失效号</button>
             <button id="syncProviders" type="button" class="btn secondary small">同步到 Providers</button>
             <button id="refreshAccounts" type="button" class="btn secondary small">刷新列表</button>
             <button id="goOAuth" type="button" class="btn secondary small">+ 网页登录授权</button>
@@ -174,6 +175,7 @@
         <div class="section-head">
           <h2>生图额度统计</h2>
           <div class="pool-actions">
+            <button id="cleanupInvalidStats" type="button" class="btn secondary small" title="检测失效/封禁账号，仅自动移除 OpenAI 明确返回 account_deactivated 的废号">检测清理失效号</button>
             <button id="refreshLimitedQuota" type="button" class="btn secondary small">一键检测限流账号</button>
             <button id="refreshStatsQuota" type="button" class="btn primary small">刷新全部额度</button>
             <button id="reloadStats" type="button" class="btn secondary small">重新读取</button>

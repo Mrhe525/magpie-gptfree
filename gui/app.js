@@ -363,6 +363,8 @@
     poolBusy = next;
     const hasRows = !!$("poolList")?.querySelector(".account-row");
     $("refreshAllPool").disabled = poolBusy || !hasRows;
+    if ($("cleanupInvalidPool")) $("cleanupInvalidPool").disabled = poolBusy || !hasRows;
+    if ($("cleanupInvalidStats")) $("cleanupInvalidStats").disabled = poolBusy || !hasRows;
     if ($("syncProviders")) $("syncProviders").disabled = poolBusy;
     if ($("refreshStatsQuota")) $("refreshStatsQuota").disabled = poolBusy || !hasRows;
     if ($("refreshLimitedQuota")) {
@@ -430,6 +432,34 @@
       } else {
         const extra = res.quotaChecked > 0 ? ` · 生图总剩余额度 ${res.quotaStats?.totalQuota ?? 0}` : "";
         notice(`检测完成：有效 ${res.valid} 个 · 续期 ${res.renewed} 个 · 失败 ${res.failed} 个${extra}`);
+      }
+    } catch (err) {
+      notice(err.message, true);
+    } finally {
+      setPoolBusyState(false);
+    }
+  }
+  async function cleanupInvalidAccounts() {
+    if (poolBusy || busy) return;
+    setPoolBusyState(true);
+    try {
+      notice("正在检测号池中的失效/封禁账号（仅清理 OpenAI 确认已停用账号）…");
+      const proxy = ($("poolProxyInput").value || $("statsProxyInput")?.value || $("proxyInput").value || "").trim();
+      const res = await api("accounts/cleanup-invalid", { proxy });
+      for (const item of res.keptAccounts || []) {
+        rowMessages.set(item.id, "保留原因：" + (item.reason || "非封号错误"));
+      }
+      if (activeTab === "stats") {
+        await loadStats();
+      } else {
+        await loadPool();
+      }
+      if (res.removed > 0) {
+        notice(`清理完成（检测 ${res.checked} 个）：已移除 ${res.removed} 个封禁/停用失效号${res.recovered ? ` · 恢复 ${res.recovered} 个` : ""} · 保留 ${res.kept} 个`);
+      } else if (res.recovered > 0) {
+        notice(`检测完成（检测 ${res.checked} 个）：未发现封禁失效号，自动恢复 ${res.recovered} 个账号`);
+      } else {
+        notice(`检测完成（检测 ${res.checked} 个）：未发现 OpenAI 封禁/停用失效号，全部保留`);
       }
     } catch (err) {
       notice(err.message, true);
@@ -541,6 +571,7 @@
     const limitedAccounts = Number(qs.limited ?? 0);
     const uncheckedAccounts = Number(qs.unchecked ?? 0);
     const erroredAccounts = Number(qs.errored ?? 0);
+    const needsRenewAccounts = Number(qs.needsRenew ?? 0);
     const totalQuota = Number(qs.totalQuota ?? 0);
     const totalSuccess = Number(qs.totalSuccess ?? 0);
     const totalFail = Number(qs.totalFail ?? 0);
@@ -555,11 +586,14 @@
     $("statTotalFail").textContent = String(totalFail);
     $("statQuotaNote").textContent = `已知可用合计 ${totalQuota} · 额度未知 ${qs.unknown ?? 0} 个（可提交 ${qs.availableUnknown ?? 0} 个）`;
     $("statsMeta").textContent = totalAccounts
-      ? `共 ${totalAccounts} 个账号 · 可用 ${activeAccounts} · 限流 ${limitedAccounts} · 待检测 ${uncheckedAccounts}${erroredAccounts ? ` · 查询失败 ${erroredAccounts}` : ""}`
+      ? `共 ${totalAccounts} 个账号 · 可用 ${activeAccounts} · 限流 ${limitedAccounts} · 待检测 ${uncheckedAccounts}${needsRenewAccounts ? ` · 待续期/重授权 ${needsRenewAccounts}` : ""}${erroredAccounts ? ` · 查询失败 ${erroredAccounts}` : ""}`
       : "号池暂无账号 · 请先在「批量导入」添加账号";
 
     if ($("refreshStatsQuota")) {
       $("refreshStatsQuota").disabled = poolBusy || !accounts.length;
+    }
+    if ($("cleanupInvalidStats")) {
+      $("cleanupInvalidStats").disabled = poolBusy || !accounts.length;
     }
     if ($("refreshLimitedQuota")) {
       $("refreshLimitedQuota").disabled = poolBusy || limitedAccounts === 0;
@@ -578,6 +612,9 @@
     } else if (uncheckedAccounts > 0) {
       hint.classList.remove("hidden");
       hint.textContent = `当前有 ${uncheckedAccounts} 个账号尚未获取 chatgpt.com 生图额度，可点击右上角「刷新全部额度」实时检测（不会伪造或估算数值）。`;
+    } else if (needsRenewAccounts > 0) {
+      hint.classList.remove("hidden");
+      hint.textContent = `当前有 ${needsRenewAccounts} 个账号待续期或需重新鉴权，可点击「当前账号」查看，或前往账号列表执行检测刷新。`;
     } else if (totalAccounts > 0 && limitedAccounts === totalAccounts) {
       hint.classList.remove("hidden");
       hint.textContent = "上游返回所有账号当前生图剩余额度均为 0（已限流）。请等待官方配额恢复或补充新账号。";
@@ -1451,6 +1488,8 @@
     });
     $("refreshAccounts").addEventListener("click", loadPool);
     $("refreshAllPool").addEventListener("click", () => refreshAccounts({ all: true }));
+    $("cleanupInvalidPool")?.addEventListener("click", cleanupInvalidAccounts);
+    $("cleanupInvalidStats")?.addEventListener("click", cleanupInvalidAccounts);
     $("syncProviders")?.addEventListener("click", syncProvidersNow);
     $("refreshLimitedQuota")?.addEventListener("click", () => refreshAccounts({ limitedOnly: true, quotaOnly: true }));
     $("refreshStatsQuota")?.addEventListener("click", () => refreshAccounts({ all: true, quotaOnly: true }));
