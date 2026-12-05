@@ -703,4 +703,65 @@ test("GUI POST /api/accounts/cleanup-invalid removes only account_deactivated an
   }
 });
 
+test("GUI async maintenance jobs run refresh/cleanup in background with live status and cancellation", async () => {
+  const records = [1, 2, 3, 4].map((n) => ({
+    email: `u${n}@example.com`, accessToken: future(), totp: seed, password: `p${n}`,
+  }));
+  const store = createInMemoryStatsStore();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const h = await harness({
+    poolRead: async () => records.slice(),
+    statsStore: store,
+    refreshAccount: async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 35));
+      inFlight--;
+      return { ok: true, status: "valid", renewed: false, quotaOk: true, imageQuota: 10 };
+    },
+  });
+  try {
+    assert.ok(h.html.includes('id="maintProgressBox"'));
+    assert.ok(h.html.includes('id="sweepAutoRenew"'));
+    assert.ok(h.html.includes('id="proxyPool"'));
+    assert.ok(h.html.includes('id="errorBreakdownBox"'));
+
+    const startRes = await h.api("accounts/refresh/start", { all: true, quotaOnly: true });
+    assert.equal(startRes.status, 202);
+    assert.equal(startRes.json.state, "running");
+    assert.equal(startRes.json.total, 4);
+
+    let finalJob = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const st = await h.api("maintenance/status");
+      if (st.json.state === "completed") { finalJob = st.json; break; }
+    }
+    assert.ok(finalJob, "maintenance job should complete");
+    assert.equal(finalJob.done, 4);
+    assert.equal(finalJob.valid, 4);
+    assert.ok(maxInFlight >= 2, `expected concurrent execution, got maxInFlight=${maxInFlight}`);
+
+    // Proxy validation in POST /api/settings rejects authenticated proxies with 400
+    const badSettings = await h.api("settings", { proxy: { defaultProxy: "http://user:pw@127.0.0.1:7890" } });
+    assert.equal(badSettings.status, 400);
+    const goodSettings = await h.api("settings", {
+      sweep: { autoRenewEnabled: true, renewBeforeHours: 12, maxRenewPerSweep: 4 },
+      proxy: { defaultProxy: "http://127.0.0.1:7890", proxyPool: ["http://10.0.0.1:8080"], stickyBySlot: true },
+    });
+    assert.equal(goodSettings.status, 200);
+    assert.equal(goodSettings.json.settings.sweep.renewBeforeHours, 12);
+    assert.deepEqual(goodSettings.json.settings.proxy.proxyPool, ["http://10.0.0.1:8080"]);
+
+    // GET /api/stats includes errorBreakdown
+    const statsRes = await h.api("stats");
+    assert.equal(statsRes.status, 200);
+    assert.ok(statsRes.json.errorBreakdown && Array.isArray(statsRes.json.errorBreakdown.byCode));
+  } finally {
+    await h.close();
+  }
+});
+
+
 

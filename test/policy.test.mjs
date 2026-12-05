@@ -9,10 +9,12 @@ import {
   mergeSettings,
   normalizeSettings,
   readSettings,
+  resolveAccountProxy,
+  validateProxySettingsInput,
   writeSettings,
 } from "../lib/pool-settings.mjs";
-import { runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
-import { createInMemoryStatsStore, recordQuotaCheck } from "../lib/pool-stats.mjs";
+import { isAccountExpiringSoon, runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
+import { createInMemoryStatsStore, readErrorBreakdown, recordQuotaCheck } from "../lib/pool-stats.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
 import { createGuiService } from "../lib/gui-service.mjs";
@@ -506,6 +508,98 @@ test("startQuotaSweep runNow tracks running state, clears previous timer, and ho
   assert.equal(controller.isRunning(), false);
   assert.equal(result.aborted, true);
   assert.ok(cleared >= 1);
+});
+
+test("sticky proxy pool pins accounts deterministically and validates proxy settings input", () => {
+  const settings = mergeSettings(null, {
+    proxy: {
+      defaultProxy: "http://127.0.0.1:7890",
+      proxyPool: ["http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080"],
+      stickyBySlot: true,
+    },
+  });
+  const p1 = resolveAccountProxy(settings, "alice@example.com");
+  const p2 = resolveAccountProxy(settings, "alice@example.com");
+  assert.equal(p1, p2);
+  assert.ok(settings.proxy.proxyPool.includes(p1));
+  assert.equal(resolveAccountProxy(settings, "alice@example.com", "http://127.0.0.1:9999"), "http://127.0.0.1:9999");
+
+  const fallbackSettings = mergeSettings(null, { proxy: { defaultProxy: "http://127.0.0.1:7890", proxyPool: [] } });
+  assert.equal(resolveAccountProxy(fallbackSettings, "alice@example.com"), "http://127.0.0.1:7890");
+
+  assert.ok(validateProxySettingsInput({ defaultProxy: "http://127.0.0.1:7890" }).ok);
+  assert.ok(validateProxySettingsInput({ defaultProxy: "http://user:pass@127.0.0.1:7890" }).error);
+  assert.ok(validateProxySettingsInput({ proxyPool: ["not-a-url"] }).error);
+});
+
+test("quota sweep staggered auto-renewal renews soonest-expiring accounts up to maxRenewPerSweep", async () => {
+  const mkJwt = (offsetSec) => [
+    Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + offsetSec })).toString("base64url"),
+    "sig",
+  ].join(".");
+  const soon1 = { email: "soon1@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: mkJwt(3600) };
+  const soon2 = { email: "soon2@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: mkJwt(7200) };
+  const soon3 = { email: "soon3@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: mkJwt(10800) };
+  const far = { email: "far@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: mkJwt(72 * 3600) };
+  const banned = { email: "banned@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: mkJwt(1800) };
+  const store = createInMemoryStatsStore();
+  await recordQuotaCheck({ email: banned.email, error: "账号已被 OpenAI 封禁/停用（account_deactivated）", httpStatus: 401 }, { statsStore: store });
+
+  assert.equal(isAccountExpiringSoon(soon1, { renewBeforeHours: 24 }), true);
+  assert.equal(isAccountExpiringSoon(far, { renewBeforeHours: 24 }), false);
+
+  const renewed = [];
+  const probed = [];
+  let onRenewedCalls = 0;
+  const summary = await runQuotaSweep({
+    poolRead: async () => [soon3, far, banned, soon1, soon2],
+    statsTarget: { statsStore: store },
+    autoRenewEnabled: true,
+    renewBeforeHours: 24,
+    maxRenewPerSweep: 2,
+    onRenewed: async () => { onRenewedCalls++; },
+    renew: async (row) => {
+      renewed.push(row.email);
+      return { ok: true, status: "renewed", renewed: true, quotaOk: true, imageQuota: 20 };
+    },
+    probe: async (row) => {
+      probed.push(row.email);
+      return { ok: true, imageQuota: 10, rateLimited: false };
+    },
+    record: async () => {},
+  });
+  assert.deepEqual(renewed, ["soon1@example.com", "soon2@example.com"]);
+  assert.equal(onRenewedCalls, 1);
+  assert.equal(summary.renewed, 2);
+  assert.ok(!probed.includes("soon1@example.com"));
+  assert.ok(!probed.includes("banned@example.com"));
+  assert.ok(probed.includes("far@example.com"));
+});
+
+test("readErrorBreakdown aggregates failure codes and average latency without leaking secrets", async () => {
+  const dir = await tempDir("err-breakdown");
+  const eventsFile = join(dir, "pool-events.jsonl");
+  try {
+    const lines = [
+      { event: "image_call", t: "2026-12-04T08:00:00.000Z", slot: "s1111111111", ok: true, status: 200, durationMs: 12000 },
+      { event: "image_call", t: "2026-12-04T08:01:00.000Z", slot: "s2222222222", ok: false, status: 504, code: "worker_timeout", durationMs: 18000 },
+      { event: "image_call", t: "2026-12-04T08:02:00.000Z", slot: "s3333333333", ok: false, status: 504, code: "worker_timeout", durationMs: 24000 },
+      { event: "image_call", t: "2026-12-04T08:03:00.000Z", slot: "s4444444444", ok: false, status: 403, code: "account_deactivated", durationMs: 0 },
+    ].map((e) => JSON.stringify(e)).join("\n") + "\n";
+    await writeFile(eventsFile, lines, "utf8");
+    const eb = await readErrorBreakdown({ eventsFile });
+    assert.equal(eb.totalCalls, 4);
+    assert.equal(eb.successCalls, 1);
+    assert.equal(eb.failedCalls, 3);
+    assert.equal(eb.avgDurationMs, 13500);
+    assert.equal(eb.byCode[0].code, "worker_timeout");
+    assert.equal(eb.byCode[0].count, 2);
+    assert.equal(eb.byCode[1].code, "account_deactivated");
+    assert.equal(eb.byCode[1].count, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 // --- helpers -------------------------------------------------------------

@@ -985,3 +985,60 @@ test("createPythonWorkerPool reuses persistent Python worker processes and enfor
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("runtime account_deactivated during image reauth isolates the banned account immediately", async () => {
+  const banned = { email: "deadban@example.com", password: "p", totp: seed, accessToken: jwt(-60, "deadban@example.com") };
+  const healthy = { email: "goodok@example.com", password: "p", totp: seed, accessToken: jwt(3600, "goodok@example.com") };
+  const store = createInMemoryStatsStore();
+  await recordQuotaCheck({ email: healthy.email, quota: 10, hasImageLimit: true }, { statsStore: store });
+
+  let bannedReauthAttempts = 0;
+  const runRequest = () => poolFetch(CODEX_BASE + "/images/generations", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-image-2", prompt: "sunset" }),
+  }, {
+    read: async () => [banned, healthy],
+    preferredSlot: accountSlotTag(banned.email),
+    statsStore: store,
+    reauthenticate: async (acc) => {
+      if (acc.email === banned.email) {
+        bannedReauthAttempts++;
+        throw new Error("DSH HTTP 授权未完成（account_deactivated）");
+      }
+      return acc;
+    },
+    runWorker: async (payload) => {
+      assert.equal(payload.access_token, healthy.accessToken);
+      return { ok: true, created: 1, data: [{ b64_json: "AAA", media_type: "image/png" }] };
+    },
+  });
+
+  // First call: banned expires -> reauth returns account_deactivated -> marks deactivated & fails over to healthy.
+  const r1 = await runRequest();
+  assert.equal(r1.status, 200);
+  // Wait: banned was in fallback while healthy was in primary; force banned as only expired account first to trigger reauth!
+  const soloStore = createInMemoryStatsStore();
+  let soloReauth = 0;
+  const soloReq = () => poolFetch(CODEX_BASE + "/images/generations", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-image-2", prompt: "sunset" }),
+  }, {
+    read: async () => [banned],
+    statsStore: soloStore,
+    reauthenticate: async () => {
+      soloReauth++;
+      throw new Error("DSH HTTP 授权未完成（account_deactivated）");
+    },
+    runWorker: async () => { throw new Error("should not reach worker"); },
+  });
+  const s1 = await soloReq();
+  assert.equal(s1.status, 403);
+  assert.equal(soloReauth, 1);
+  assert.equal((await readPoolStats({ statsStore: soloStore })).accounts[accountSlotTag(banned.email)].deactivated, true);
+
+  // Second call: deactivated account is completely isolated before even attempting reauth!
+  const s2 = await soloReq();
+  assert.equal(s2.status, 401);
+  assert.equal(soloReauth, 1);
+});
+
