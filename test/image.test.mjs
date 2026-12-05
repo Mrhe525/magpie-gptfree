@@ -1042,3 +1042,51 @@ test("runtime account_deactivated during image reauth isolates the banned accoun
   assert.equal(soloReauth, 1);
 });
 
+test("multiplexed createPythonWorkerPool executes concurrent jobs on a single Python PID", async () => {
+  const pythonCmd = process.platform === "win32" ? "python" : "python3";
+  if (spawnSync(pythonCmd, ["--version"]).status !== 0) return;
+  const tmp = await mkdtemp(join(tmpdir(), "gptfree-mux-"));
+  const muxScript = join(tmp, "mux_daemon.py");
+  await writeFile(
+    muxScript,
+    "import concurrent.futures, json, os, sys, threading, time\n" +
+      "lock = threading.Lock()\n" +
+      "def handle(req):\n" +
+      "  rid = req.pop('_req_id', None)\n" +
+      "  time.sleep(req.get('sleep', 0))\n" +
+      "  frame = {'ok': True, 'pid': os.getpid(), 'id': req.get('id')}\n" +
+      "  if rid is not None: frame['_req_id'] = rid\n" +
+      "  with lock:\n" +
+      "    sys.stdout.buffer.write((json.dumps(frame) + '\\n').encode('utf-8'))\n" +
+      "    sys.stdout.buffer.flush()\n" +
+      "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n" +
+      "  for line in sys.stdin.buffer:\n" +
+      "    if not line.strip(): continue\n" +
+      "    ex.submit(handle, json.loads(line.decode('utf-8')))\n",
+    "utf8",
+  );
+  const pool = createPythonWorkerPool({
+    python: async () => pythonCmd,
+    workerPath: muxScript,
+    maxWorkers: 1,
+    maxConcurrencyPerWorker: 4,
+    idleTtlMs: 5000,
+    maxJobsPerWorker: 20,
+  });
+  try {
+    const t0 = Date.now();
+    const results = await Promise.all([1, 2, 3, 4].map((id) => pool.run({ id, sleep: 0.12 })));
+    const elapsed = Date.now() - t0;
+    assert.deepEqual(results.map((r) => r.id), [1, 2, 3, 4]);
+    const pids = new Set(results.map((r) => r.pid));
+    assert.equal(pids.size, 1, `expected 1 multiplexed PID, got ${pids.size}`);
+    assert.ok(elapsed < 420, `expected parallel execution (<420ms), took ${elapsed}ms`);
+    const st = pool.stats();
+    assert.equal(st.maxConcurrencyPerWorker, 4);
+    assert.equal(st.totalCapacity, 4);
+  } finally {
+    pool.destroyAll();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+

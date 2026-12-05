@@ -726,6 +726,10 @@ test("GUI async maintenance jobs run refresh/cleanup in background with live sta
     assert.ok(h.html.includes('id="sweepAutoRenew"'));
     assert.ok(h.html.includes('id="proxyPool"'));
     assert.ok(h.html.includes('id="errorBreakdownBox"'));
+    assert.ok(h.html.includes('id="exportPoolBtn"'));
+    assert.ok(h.html.includes('id="statsProblematicBtn"'));
+    assert.ok(h.html.includes('id="alertsWebhookUrl"'));
+    assert.ok(h.html.includes('id="testAlertBtn"'));
 
     const startRes = await h.api("accounts/refresh/start", { all: true, quotaOnly: true });
     assert.equal(startRes.status, 202);
@@ -743,9 +747,26 @@ test("GUI async maintenance jobs run refresh/cleanup in background with live sta
     assert.equal(finalJob.valid, 4);
     assert.ok(maxInFlight >= 2, `expected concurrent execution, got maxInFlight=${maxInFlight}`);
 
-    // Proxy validation in POST /api/settings rejects authenticated proxies with 400
-    const badSettings = await h.api("settings", { proxy: { defaultProxy: "http://user:pw@127.0.0.1:7890" } });
+    // Proxy validation in POST /api/settings rejects invalid schemes with 400
+    const badSettings = await h.api("settings", { proxy: { defaultProxy: "ftp://127.0.0.1:21" } });
     assert.equal(badSettings.status, 400);
+
+    // Authenticated HTTP and SOCKS5 proxies are encrypted and masked in responses
+    const authProxySettings = await h.api("settings", {
+      proxy: {
+        defaultProxy: "http://alice:supersecret@10.0.0.1:8080",
+        proxyPool: ["socks5h://bob:topsecret@10.0.0.2:1080"],
+        stickyBySlot: true,
+      },
+    });
+    assert.equal(authProxySettings.status, 200);
+    assert.equal(authProxySettings.json.settings.proxy.defaultProxy, "http://alice:***@10.0.0.1:8080");
+    assert.deepEqual(authProxySettings.json.settings.proxy.proxyPool, ["socks5h://bob:***@10.0.0.2:1080"]);
+    assert.equal(authProxySettings.json.settings.proxy.encrypted, true);
+    assert.ok(!JSON.stringify(authProxySettings.json).includes("supersecret"));
+    assert.ok(!JSON.stringify(authProxySettings.json).includes("topsecret"));
+
+    // Plain unauthenticated proxies work cleanly too
     const goodSettings = await h.api("settings", {
       sweep: { autoRenewEnabled: true, renewBeforeHours: 12, maxRenewPerSweep: 4 },
       proxy: { defaultProxy: "http://127.0.0.1:7890", proxyPool: ["http://10.0.0.1:8080"], stickyBySlot: true },
@@ -758,6 +779,56 @@ test("GUI async maintenance jobs run refresh/cleanup in background with live sta
     const statsRes = await h.api("stats");
     assert.equal(statsRes.status, 200);
     assert.ok(statsRes.json.errorBreakdown && Array.isArray(statsRes.json.errorBreakdown.byCode));
+  } finally {
+    await h.close();
+  }
+});
+
+test("GUI supports masked CSV/TXT account export and Webhook test alerts", async () => {
+  const token = [
+    Buffer.from('{"alg":"RS256"}').toString("base64url"),
+    Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 12 * 3600 })).toString("base64url"),
+    "sig",
+  ].join(".");
+  const records = [
+    { email: "expiring-secret@example.com", password: "pw", totp: "JBSWY3DPEHPK3PXP", accessToken: token },
+  ];
+  const alertCalls = [];
+  const h = await harness({
+    poolRead: async () => records.slice(),
+    alertSender: async (opts) => {
+      alertCalls.push(opts);
+      return { sent: true, skipped: false, status: 200 };
+    },
+  });
+  try {
+    // Test CSV export (masked, no raw email or password)
+    const csvRes = await fetch(h.base + "api/accounts/export?scope=problematic&format=csv", {
+      headers: { "X-GPTFree-Session": h.token, Origin: "null" },
+    });
+    assert.equal(csvRes.status, 200);
+    assert.equal(csvRes.headers.get("x-export-count"), "1");
+    const csvBody = await csvRes.text();
+    assert.ok(csvBody.includes("slotTag,email,planType,state"));
+    assert.ok(!csvBody.includes("expiring-secret@example.com"), "raw email must be masked");
+    assert.ok(!csvBody.includes("JBSWY3DPEHPK3PXP"), "totp secret must never be exported");
+
+    // Test TXT export
+    const txtRes = await fetch(h.base + "api/accounts/export?scope=all&format=txt", {
+      headers: { "X-GPTFree-Session": h.token, Origin: "null" },
+    });
+    assert.equal(txtRes.status, 200);
+    const txtBody = await txtRes.text();
+    assert.ok(txtBody.includes("GPT号池脱敏账号清单"));
+
+    // Test Webhook alert validation and send
+    const badAlert = await h.api("alerts/test", { webhookUrl: "http://user:pw@hooks.example.com/1" });
+    assert.equal(badAlert.status, 400);
+    const okAlert = await h.api("alerts/test", { webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/test-123" });
+    assert.equal(okAlert.status, 200);
+    assert.equal(okAlert.json.ok, true);
+    assert.equal(alertCalls.length, 1);
+    assert.equal(alertCalls[0].testMode, true);
   } finally {
     await h.close();
   }

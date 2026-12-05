@@ -18,6 +18,18 @@ import { createInMemoryStatsStore, readErrorBreakdown, recordQuotaCheck } from "
 import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
 import { createGuiService } from "../lib/gui-service.mjs";
+import {
+  maskProxyUrl,
+  mergeProxyPatchWithVault,
+  readProxyVault,
+  resolveVaultAccountProxy,
+  writeProxyVault,
+} from "../lib/proxy-vault.mjs";
+import {
+  evaluateAndSendAlert,
+  formatWebhookPayload,
+  resetAlertCooldownForTest,
+} from "../lib/pool-alerts.mjs";
 
 async function tempDir(tag) {
   return mkdtemp(join(tmpdir(), `gptfree-${tag}-`));
@@ -600,6 +612,131 @@ test("readErrorBreakdown aggregates failure codes and average latency without le
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("weighted health-score routing softly deprioritizes accounts with high historical failure rate", () => {
+  const highFail = { email: "flaky@example.com" };
+  const healthy = { email: "steady@example.com" };
+  const stats = {
+    accounts: {
+      [accountSlotTag(highFail.email)]: { imageQuota: 10, successCalls: 4, failCalls: 10, quotaCheckedAt: new Date().toISOString() },
+      [accountSlotTag(healthy.email)]: { imageQuota: 10, successCalls: 18, failCalls: 1, quotaCheckedAt: new Date().toISOString() },
+    },
+  };
+  const ordered = rotateAccountsForTest([highFail, healthy], stats, {
+    strategy: "quotaFirst",
+    skipRateLimited: true,
+    respectPreferredSlot: false,
+    prioritySlots: [],
+  });
+  assert.equal(ordered[0].email, "steady@example.com");
+  assert.equal(ordered[1].email, "flaky@example.com");
+});
+
+test("encrypted proxy-vault stores auth/SOCKS5 proxies safely and rehydrates masked UI edits", async () => {
+  const dir = await tempDir("proxy-vault");
+  try {
+    const written = await writeProxyVault({
+      defaultProxy: "http://alice:p4ssw0rd@proxy.example.com:8080",
+      proxyPool: ["socks5h://bob:s3cret@10.0.0.1:1080", "socks5://carol:k3y@10.0.0.2:1080"],
+      stickyBySlot: true,
+    }, { root: dir });
+    assert.equal(written.proxyPool.length, 2);
+
+    // Ciphertext file on disk must never contain plaintext credentials
+    const rawOnDisk = await readFile(join(dir, "proxy-vault.enc.json"), "utf8");
+    assert.ok(!rawOnDisk.includes("p4ssw0rd"));
+    assert.ok(!rawOnDisk.includes("s3cret"));
+    assert.ok(!rawOnDisk.includes("proxy.example.com"));
+
+    // Round-trip decryption
+    const loaded = await readProxyVault({ root: dir });
+    assert.equal(loaded.defaultProxy, "http://alice:p4ssw0rd@proxy.example.com:8080");
+    assert.deepEqual(loaded.proxyPool, ["socks5h://bob:s3cret@10.0.0.1:1080", "socks5://carol:k3y@10.0.0.2:1080"]);
+
+    // Masked UI echo rehydrates real credentials without clobbering
+    const maskedDefault = maskProxyUrl(loaded.defaultProxy);
+    const maskedPool = loaded.proxyPool.map(maskProxyUrl);
+    assert.equal(maskedDefault, "http://alice:***@proxy.example.com:8080");
+    const merged = mergeProxyPatchWithVault(loaded, {
+      defaultProxy: maskedDefault,
+      proxyPool: [...maskedPool, "http://10.0.0.3:8080"],
+      stickyBySlot: true,
+    });
+    assert.equal(merged.defaultProxy, "http://alice:p4ssw0rd@proxy.example.com:8080");
+    assert.equal(merged.proxyPool[0], "socks5h://bob:s3cret@10.0.0.1:1080");
+    assert.equal(merged.proxyPool[2], "http://10.0.0.3:8080");
+
+    // Sticky resolution
+    const p1 = resolveVaultAccountProxy(loaded, null, "user@example.com");
+    const p2 = resolveVaultAccountProxy(loaded, null, "user@example.com");
+    assert.equal(p1, p2);
+    assert.ok(loaded.proxyPool.includes(p1));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pool-alerts formats platform payloads, enforces low-water thresholds, and throttles cooldown", async () => {
+  resetAlertCooldownForTest();
+  assert.equal(formatWebhookPayload("https://open.feishu.cn/open-apis/bot/v2/hook/abc", "T", ["L1"]).msg_type, "text");
+  assert.equal(formatWebhookPayload("https://oapi.dingtalk.com/robot/send?access_token=1", "T", ["L1"]).msgtype, "text");
+  assert.ok(formatWebhookPayload("https://discord.com/api/webhooks/1/2", "T", ["L1"]).content.includes("T"));
+
+  const sentBodies = [];
+  const fetcher = async (_url, opts) => {
+    sentBodies.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  const cfg = {
+    alerts: {
+      enabled: true,
+      webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+      minActiveAccounts: 10,
+      minTotalQuota: 100,
+      alertOnDeactivated: true,
+      cooldownMinutes: 60,
+    },
+  };
+
+  // Healthy -> skipped
+  const healthy = await evaluateAndSendAlert({
+    settings: cfg,
+    quotaStats: { total: 20, active: 20, limited: 0, needsRenew: 0, totalQuota: 300, deactivated: 0 },
+    fetcher,
+    nowMs: 1_000_000,
+  });
+  assert.equal(healthy.sent, false);
+  assert.equal(healthy.reason, "healthy");
+
+  // Low water -> sent once, then suppressed during cooldown
+  const low1 = await evaluateAndSendAlert({
+    settings: cfg,
+    quotaStats: { total: 20, active: 5, limited: 15, needsRenew: 0, totalQuota: 40, deactivated: 1 },
+    fetcher,
+    nowMs: 1_000_000,
+  });
+  assert.equal(low1.sent, true);
+  assert.equal(sentBodies.length, 1);
+
+  const low2 = await evaluateAndSendAlert({
+    settings: cfg,
+    quotaStats: { total: 20, active: 5, limited: 15, needsRenew: 0, totalQuota: 40, deactivated: 1 },
+    fetcher,
+    nowMs: 1_000_000 + 60_000,
+  });
+  assert.equal(low2.sent, false);
+  assert.equal(low2.reason, "cooldown");
+
+  // After cooldown -> sent again
+  const low3 = await evaluateAndSendAlert({
+    settings: cfg,
+    quotaStats: { total: 20, active: 5, limited: 15, needsRenew: 0, totalQuota: 40, deactivated: 0 },
+    fetcher,
+    nowMs: 1_000_000 + 61 * 60_000,
+  });
+  assert.equal(low3.sent, true);
+  assert.equal(sentBodies.length, 2);
 });
 
 // --- helpers -------------------------------------------------------------

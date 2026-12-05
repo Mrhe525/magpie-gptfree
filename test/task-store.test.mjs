@@ -160,3 +160,25 @@ test('restricted failures and corruption never dispatch an executor', async t =>
   await writeFile(join(root, 'tasks', id, (await store.detail(id)).items[0].attemptId + '.enc'), 'bad');
   await assert.rejects(store.file(id, 0)); assert.equal((await store.detail(id)).items[0].storage, 'unreadable'); assert.equal(calls, 0);
 });
+
+test('prune caps completed task directories at maxTasks while keeping active tasks', async t => {
+  let now = 1000;
+  const { root, store, id: activeId } = await fixture(t, { clock: () => now, maxTasks: 3 });
+  const finishedIds = [];
+  for (let i = 0; i < 5; i++) {
+    now += 1000;
+    const tid = await store.start({ kind: 'chat' });
+    await store.finish(tid, { status: 'complete' });
+    finishedIds.push(tid);
+  }
+  await store.prune();
+  const remaining = (await readdir(join(root, 'tasks'))).filter(n => /^[0-9a-f-]{36}$/.test(n));
+  assert.ok(remaining.includes(activeId), 'running task must not be evicted');
+  assert.ok(!remaining.includes(finishedIds[0]), 'oldest finished task should be evicted');
+  assert.ok(!remaining.includes(finishedIds[1]), 'second oldest finished task should be evicted');
+  assert.ok(!remaining.includes(finishedIds[2]), 'third oldest finished task should be evicted to stay within maxTasks');
+  assert.ok(remaining.includes(finishedIds[3]));
+  assert.ok(remaining.includes(finishedIds[4]));
+  assert.equal(remaining.length, 3);
+  assert.equal((await store.list()).length, 3);
+});
