@@ -373,69 +373,215 @@
     }
     if ($("reloadStats")) $("reloadStats").disabled = poolBusy;
   }
+  let maintPollTimer = null;
+  let activeMaintJobId = null;
+
+  function stopMaintPolling() {
+    if (maintPollTimer) {
+      clearTimeout(maintPollTimer);
+      maintPollTimer = null;
+    }
+  }
+
+  function renderMaintenanceProgress(job) {
+    const box = $("maintProgressBox");
+    if (!box) return;
+    if (!job || job.state === "idle") {
+      box.classList.add("hidden");
+      return;
+    }
+    const isRunning = job.state === "running";
+    box.classList.remove("hidden");
+    const pct = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 100;
+    const title = job.mode === "cleanup"
+      ? (isRunning ? "正在后台检测并清理封禁失效号…" : job.state === "canceled" ? "失效号清理已停止" : "失效号清理完成")
+      : job.quotaOnly
+        ? (isRunning ? "正在后台并发检测生图额度…" : job.state === "canceled" ? "额度检测已停止" : "额度检测完成")
+        : (isRunning ? "正在后台并发检测并刷新授权…" : job.state === "canceled" ? "批量检测已停止" : "批量检测完成");
+    $("maintTitle").textContent = title;
+    const detailBits = [`${job.done} / ${job.total} (${pct}%)`];
+    if (job.mode === "cleanup") {
+      detailBits.push(`清理 ${job.removed || 0}`, `恢复 ${job.recovered || 0}`, `保留 ${job.kept || 0}`);
+    } else if (job.quotaOnly) {
+      detailBits.push(`已更新 ${job.quotaChecked || 0}`, `失败 ${job.failed || 0}`);
+    } else {
+      detailBits.push(`有效 ${job.valid || 0}`, `续期 ${job.renewed || 0}`, `失败 ${job.failed || 0}`);
+    }
+    $("maintMeta").textContent = detailBits.join(" · ");
+    const fill = $("maintProgressFill");
+    if (fill) fill.style.width = pct + "%";
+    const track = $("maintProgressTrack");
+    if (track) track.setAttribute("aria-valuenow", String(pct));
+    const cancelBtn = $("maintCancelBtn");
+    if (cancelBtn) {
+      cancelBtn.classList.toggle("hidden", !isRunning);
+      cancelBtn.disabled = !isRunning;
+    }
+    const lastEv = Array.isArray(job.events) && job.events.length ? job.events[job.events.length - 1] : null;
+    const lastText = lastEv
+      ? (job.mode === "cleanup"
+        ? `最近处理：${lastEv.email || ""} · ${lastEv.action === "removed" ? "已移除封禁号" : lastEv.action === "recovered" ? "已恢复" : "保留"}${lastEv.reason ? `（${lastEv.reason}）` : ""}`
+        : `最近处理：${lastEv.email || ""} · ${lastEv.quotaOk === true ? `剩余额度 ${lastEv.imageQuota ?? "未知"}` : lastEv.status === "renewed" ? "已续期" : lastEv.status === "valid" ? "有效" : `失败（${lastEv.reason || "异常"}）`}`)
+      : (job.message || "");
+    if ($("maintLastEvent")) $("maintLastEvent").textContent = lastText;
+  }
+
+  function applyRefreshResults(results, quotaOnly) {
+    for (const item of results || []) {
+      if (quotaOnly) {
+        if (item.quotaOk) {
+          rowMessages.set(item.id, "最新生图额度：剩余 " + (item.imageQuota ?? "上游未提供"));
+        } else {
+          rowMessages.set(item.id, "额度查询失败：" + (item.quotaError || item.reason || "请检查代理或网络"));
+        }
+      } else if (item.status === "valid") {
+        rowMessages.set(
+          item.id,
+          item.quotaOk === true
+            ? "上次检测：Token 有效 · 生图额度 " + (item.imageQuota ?? "上游未提供")
+            : item.quotaOk === false
+              ? "Token 有效 · 额度查询失败：" + (item.quotaError || "请检查代理")
+              : "上次检测：有效可用",
+        );
+      } else if (item.status === "renewed") {
+        rowMessages.set(
+          item.id,
+          item.quotaOk === true
+            ? "已续期 Token · 生图额度 " + (item.imageQuota ?? "上游未提供")
+            : item.quotaOk === false
+              ? "已续期 Token · 额度查询失败：" + (item.quotaError || "请检查代理")
+              : "上次刷新：已重新授权并更新 Token",
+        );
+      } else {
+        rowMessages.set(item.id, "上次刷新失败：" + (item.reason || "请检查网络或账号状态"));
+      }
+    }
+  }
+
+  function showRefreshNotice(res, { quotaOnly = false, limitedOnly = false, canceled = false } = {}) {
+    if (canceled) {
+      notice(`后台检测已停止：已处理 ${res.done ?? res.total ?? 0} 个账号`);
+      return;
+    }
+    if (quotaOnly) {
+      if (limitedOnly && (res.total ?? 0) === 0) {
+        notice("当前没有限流账号需要检测");
+      } else if (res.failed > 0 && res.quotaChecked === 0) {
+        const detail = res.results?.[0]?.quotaError || res.results?.[0]?.reason || "请检查代理或账号状态";
+        notice("额度检测失败：" + res.failed + " 个账号查询失败（" + detail + "）", true);
+      } else {
+        const totalQ = res.quotaStats?.totalQuota ?? 0;
+        const scopeText = limitedOnly ? "限流账号检测完成" : "额度检测完成";
+        notice(`${scopeText}：已更新 ${res.quotaChecked ?? (res.valid + res.renewed)} 个账号 · 当前可用总剩余额度 ${totalQ}${res.failed ? ` · 失败 ${res.failed} 个` : ""}`);
+      }
+    } else if (res.failed > 0 && res.renewed === 0 && res.valid === 0) {
+      notice("检测完成：" + res.failed + " 个账号刷新失败，请检查代理或账号状态", true);
+    } else if (res.quotaFailed > 0) {
+      notice(`检测完成：有效 ${res.valid} · 续期 ${res.renewed}（其中 ${res.quotaFailed} 个账号生图额度查询失败，请检查 chatgpt.com 代理连通性）`);
+    } else {
+      const extra = res.quotaChecked > 0 ? ` · 生图总剩余额度 ${res.quotaStats?.totalQuota ?? 0}` : "";
+      notice(`检测完成：有效 ${res.valid} 个 · 续期 ${res.renewed} 个 · 失败 ${res.failed} 个${extra}`);
+    }
+  }
+
+  async function pollMaintenanceStatus({ resumeOnly = false } = {}) {
+    stopMaintPolling();
+    try {
+      const job = await api("maintenance/status");
+      if (!job || job.state === "idle") {
+        if (!resumeOnly) setPoolBusyState(false);
+        return;
+      }
+      if (resumeOnly && job.state !== "running") return;
+      activeMaintJobId = job.id;
+      renderMaintenanceProgress(job);
+      if (job.state === "running") {
+        setPoolBusyState(true);
+        maintPollTimer = setTimeout(() => { void pollMaintenanceStatus(); }, 500);
+        return;
+      }
+      activeMaintJobId = null;
+      setPoolBusyState(false);
+      if (job.mode === "cleanup") {
+        for (const item of job.keptAccounts || []) {
+          rowMessages.set(item.id, "保留原因：" + (item.reason || "非封号错误"));
+        }
+        if (activeTab === "stats") await loadStats();
+        else await loadPool();
+        if (job.state === "canceled") {
+          notice(`失效号清理已停止：已检测 ${job.done} 个 · 已移除 ${job.removed} 个`);
+        } else if (job.state === "error") {
+          notice(job.message || "失效号检测任务失败", true);
+        } else if (job.removed > 0) {
+          notice(`清理完成（检测 ${job.done} 个）：已移除 ${job.removed} 个封禁/停用失效号${job.recovered ? ` · 恢复 ${job.recovered} 个` : ""} · 保留 ${job.kept} 个`);
+        } else if (job.recovered > 0) {
+          notice(`检测完成（检测 ${job.done} 个）：未发现封禁失效号，自动恢复 ${job.recovered} 个账号`);
+        } else {
+          notice(`检测完成（检测 ${job.done} 个）：未发现 OpenAI 封禁/停用失效号，全部保留`);
+        }
+      } else {
+        applyRefreshResults(job.results || [], job.quotaOnly === true);
+        if (activeTab === "stats") await loadStats();
+        else await loadPool();
+        if (job.state === "error") {
+          notice(job.message || "后台检测任务失败", true);
+        } else {
+          showRefreshNotice(job, {
+            quotaOnly: job.quotaOnly === true,
+            limitedOnly: job.limitedOnly === true,
+            canceled: job.state === "canceled",
+          });
+        }
+      }
+      setTimeout(() => {
+        if (!activeMaintJobId) $("maintProgressBox")?.classList.add("hidden");
+      }, 6000);
+    } catch (err) {
+      if (!resumeOnly) {
+        setPoolBusyState(false);
+        notice(err.message, true);
+      }
+    }
+  }
+
+  async function cancelMaintenanceJob() {
+    try {
+      if ($("maintCancelBtn")) $("maintCancelBtn").disabled = true;
+      await api("maintenance/cancel", {});
+      notice("正在停止后台检测任务…");
+    } catch (err) {
+      notice(err.message, true);
+    }
+  }
+
   async function refreshAccounts(payload) {
     if (poolBusy || busy) return;
     setPoolBusyState(true);
     try {
       const proxy = ($("poolProxyInput").value || $("statsProxyInput")?.value || $("proxyInput").value || "").trim();
-      const res = await api("accounts/refresh", { ...payload, proxy });
       const quotaOnly = payload?.quotaOnly === true;
-      for (const item of res.results || []) {
-        if (quotaOnly) {
-          if (item.quotaOk) {
-            rowMessages.set(item.id, "最新生图额度：剩余 " + (item.imageQuota ?? "上游未提供"));
-          } else {
-            rowMessages.set(item.id, "额度查询失败：" + (item.quotaError || item.reason || "请检查代理或网络"));
-          }
-        } else if (item.status === "valid") {
-          rowMessages.set(
-            item.id,
-            item.quotaOk === true
-              ? "上次检测：Token 有效 · 生图额度 " + (item.imageQuota ?? "上游未提供")
-              : item.quotaOk === false
-                ? "Token 有效 · 额度查询失败：" + (item.quotaError || "请检查代理")
-                : "上次检测：有效可用",
-          );
-        } else if (item.status === "renewed") {
-          rowMessages.set(
-            item.id,
-            item.quotaOk === true
-              ? "已续期 Token · 生图额度 " + (item.imageQuota ?? "上游未提供")
-              : item.quotaOk === false
-                ? "已续期 Token · 额度查询失败：" + (item.quotaError || "请检查代理")
-                : "上次刷新：已重新授权并更新 Token",
-          );
-        } else {
-          rowMessages.set(item.id, "上次刷新失败：" + (item.reason || "请检查网络或账号状态"));
+      // Batch refreshes run asynchronously with 5x concurrency + live progress bar to avoid reverse-proxy timeouts.
+      if (payload?.all === true || payload?.limitedOnly === true) {
+        const started = await api("accounts/refresh/start", { ...payload, proxy });
+        if (started.state === "completed" && started.total === 0) {
+          setPoolBusyState(false);
+          notice(payload?.limitedOnly ? "当前没有限流账号需要检测" : "号池暂无账号");
+          return;
         }
+        await pollMaintenanceStatus();
+        return;
       }
+      const res = await api("accounts/refresh", { ...payload, proxy });
+      applyRefreshResults(res.results || [], quotaOnly);
       if (activeTab === "stats") {
         await loadStats();
       } else {
         await loadPool();
       }
-      if (quotaOnly) {
-        if (payload?.limitedOnly && res.total === 0) {
-          notice("当前没有限流账号需要检测");
-        } else if (res.failed > 0 && res.quotaChecked === 0) {
-          const detail = res.results?.[0]?.quotaError || res.results?.[0]?.reason || "请检查代理或账号状态";
-          notice("额度检测失败：" + res.failed + " 个账号查询失败（" + detail + "）", true);
-        } else {
-          const totalQ = res.quotaStats?.totalQuota ?? 0;
-          const scopeText = payload?.limitedOnly ? "限流账号检测完成" : "额度检测完成";
-          notice(`${scopeText}：已更新 ${res.quotaChecked ?? (res.valid + res.renewed)} 个账号 · 当前可用总剩余额度 ${totalQ}${res.failed ? ` · 失败 ${res.failed} 个` : ""}`);
-        }
-      } else if (res.failed > 0 && res.renewed === 0 && res.valid === 0) {
-        notice("检测完成：" + res.failed + " 个账号刷新失败，请检查代理或账号状态", true);
-      } else if (res.quotaFailed > 0) {
-        notice(`检测完成：有效 ${res.valid} · 续期 ${res.renewed}（其中 ${res.quotaFailed} 个账号生图额度查询失败，请检查 chatgpt.com 代理连通性）`);
-      } else {
-        const extra = res.quotaChecked > 0 ? ` · 生图总剩余额度 ${res.quotaStats?.totalQuota ?? 0}` : "";
-        notice(`检测完成：有效 ${res.valid} 个 · 续期 ${res.renewed} 个 · 失败 ${res.failed} 个${extra}`);
-      }
+      showRefreshNotice(res, { quotaOnly, limitedOnly: payload?.limitedOnly === true });
+      setPoolBusyState(false);
     } catch (err) {
       notice(err.message, true);
-    } finally {
       setPoolBusyState(false);
     }
   }
@@ -443,27 +589,16 @@
     if (poolBusy || busy) return;
     setPoolBusyState(true);
     try {
-      notice("正在检测号池中的失效/封禁账号（仅清理 OpenAI 确认已停用账号）…");
       const proxy = ($("poolProxyInput").value || $("statsProxyInput")?.value || $("proxyInput").value || "").trim();
-      const res = await api("accounts/cleanup-invalid", { proxy });
-      for (const item of res.keptAccounts || []) {
-        rowMessages.set(item.id, "保留原因：" + (item.reason || "非封号错误"));
+      const started = await api("accounts/cleanup-invalid/start", { proxy });
+      if (started.state === "completed" && started.total === 0) {
+        setPoolBusyState(false);
+        notice("号池暂无账号需要检测");
+        return;
       }
-      if (activeTab === "stats") {
-        await loadStats();
-      } else {
-        await loadPool();
-      }
-      if (res.removed > 0) {
-        notice(`清理完成（检测 ${res.checked} 个）：已移除 ${res.removed} 个封禁/停用失效号${res.recovered ? ` · 恢复 ${res.recovered} 个` : ""} · 保留 ${res.kept} 个`);
-      } else if (res.recovered > 0) {
-        notice(`检测完成（检测 ${res.checked} 个）：未发现封禁失效号，自动恢复 ${res.recovered} 个账号`);
-      } else {
-        notice(`检测完成（检测 ${res.checked} 个）：未发现 OpenAI 封禁/停用失效号，全部保留`);
-      }
+      await pollMaintenanceStatus();
     } catch (err) {
       notice(err.message, true);
-    } finally {
       setPoolBusyState(false);
     }
   }
@@ -621,6 +756,26 @@
     } else {
       hint.classList.add("hidden");
       hint.textContent = "";
+    }
+
+    const ebBox = $("errorBreakdownBox");
+    const eb = lastStatsData?.errorBreakdown;
+    if (ebBox) {
+      if (eb && Array.isArray(eb.byCode) && eb.byCode.length > 0) {
+        ebBox.classList.remove("hidden");
+        const rate = eb.totalCalls > 0 ? Math.round((eb.successCalls / eb.totalCalls) * 100) : 0;
+        const avgText = typeof eb.avgDurationMs === "number" ? ` · 平均耗时 ${(eb.avgDurationMs / 1000).toFixed(1)}s` : "";
+        $("errorBreakdownMeta").textContent = `最近 ${eb.totalCalls} 次尝试 · 成功率 ${rate}% · 失败 ${eb.failedCalls} 次${avgText}`;
+        $("errorBreakdownPills").replaceChildren(...eb.byCode.map((item) => {
+          const isWarn = item.code === "rate_limited" || item.code === "image_quota_exhausted";
+          const label = item.status && !item.code.includes(String(item.status))
+            ? `${item.code} (${item.status}) × ${item.count}`
+            : `${item.code} × ${item.count}`;
+          return el("span", isWarn ? "error-pill warn" : "error-pill", label);
+        }));
+      } else {
+        ebBox.classList.add("hidden");
+      }
     }
 
     const visibleAccounts = filterAndSortStatsAccounts(accounts);
@@ -1245,6 +1400,11 @@
       parts.push(`巡检最长等待 ${Math.ceil(lag / 1000)} 秒，上次观测 ${new Date(scheduler.observedAtMs).toLocaleTimeString()}`);
     }
     parts.push(`跳过 ${settings.sweep.staleAfterMinutes} 分钟内已检测过的账号`);
+    if (settings.sweep.autoRenewEnabled) {
+      parts.push(`临期自动续签：提前 ${settings.sweep.renewBeforeHours ?? 24} 小时，每轮最多 ${settings.sweep.maxRenewPerSweep ?? 5} 个`);
+    } else {
+      parts.push("已关闭临期自动续签");
+    }
     return parts.join(" · ");
   }
 
@@ -1256,8 +1416,23 @@
     $("respectPreferredSlot").checked = settings.rotation.respectPreferredSlot;
     $("sweepEnabled").checked = settings.sweep.enabled;
     $("sweepPauseDuringImport").checked = settings.sweep.pauseDuringImport;
+    if ($("sweepAutoRenew")) $("sweepAutoRenew").checked = settings.sweep.autoRenewEnabled !== false;
     $("sweepInterval").value = String(settings.sweep.intervalMinutes);
     $("sweepStale").value = String(settings.sweep.staleAfterMinutes);
+    if ($("sweepRenewBeforeHours")) $("sweepRenewBeforeHours").value = String(settings.sweep.renewBeforeHours ?? 24);
+    if ($("sweepMaxRenewPerSweep")) $("sweepMaxRenewPerSweep").value = String(settings.sweep.maxRenewPerSweep ?? 5);
+    const proxyCfg = settings.proxy || { defaultProxy: "", proxyPool: [], stickyBySlot: true };
+    if ($("proxyDefault")) $("proxyDefault").value = proxyCfg.defaultProxy || "";
+    if ($("proxyPool")) $("proxyPool").value = Array.isArray(proxyCfg.proxyPool) ? proxyCfg.proxyPool.join("\n") : "";
+    if ($("proxyStickyBySlot")) $("proxyStickyBySlot").checked = proxyCfg.stickyBySlot !== false;
+    if ($("proxyHint")) {
+      const poolLen = Array.isArray(proxyCfg.proxyPool) ? proxyCfg.proxyPool.length : 0;
+      $("proxyHint").textContent = poolLen > 0
+        ? `当前生效：代理池共 ${poolLen} 个出口（${proxyCfg.stickyBySlot !== false ? "按账号固定绑定出口 IP" : "轮询分流"}）。`
+        : proxyCfg.defaultProxy
+          ? `当前生效：全局默认代理 ${proxyCfg.defaultProxy}。`
+          : "当前未配置持久化代理，生图与巡检默认直连。";
+    }
     $("sweepHint").textContent = sweepHintText(settings, data.sweep);
     const strategy = (data.strategies || []).find((s) => s.id === settings.rotation.strategy);
     $("policyHint").textContent = strategy
@@ -1275,6 +1450,10 @@
 
   async function savePolicy() {
     if (!policyState) return;
+    const proxyPoolLines = ($("proxyPool")?.value || "")
+      .split(/[\r\n]+/)
+      .map((line) => line.trim())
+      .filter(Boolean);
     const next = {
       rotation: {
         strategy: policyState.settings.rotation.strategy,
@@ -1284,15 +1463,23 @@
       sweep: {
         enabled: $("sweepEnabled").checked,
         pauseDuringImport: $("sweepPauseDuringImport").checked,
+        autoRenewEnabled: $("sweepAutoRenew") ? $("sweepAutoRenew").checked : true,
         intervalMinutes: Number($("sweepInterval").value),
         staleAfterMinutes: Number($("sweepStale").value),
+        renewBeforeHours: $("sweepRenewBeforeHours") ? Number($("sweepRenewBeforeHours").value) : 24,
+        maxRenewPerSweep: $("sweepMaxRenewPerSweep") ? Number($("sweepMaxRenewPerSweep").value) : 5,
+      },
+      proxy: {
+        defaultProxy: ($("proxyDefault")?.value || "").trim(),
+        proxyPool: proxyPoolLines,
+        stickyBySlot: $("proxyStickyBySlot") ? $("proxyStickyBySlot").checked : true,
       },
     };
     try {
       setPolicyBusy(true);
       const saved = await api("settings", next);
       applyPolicyToForm(saved);
-      notice("策略已保存，下一次生图请求即按新策略调度。");
+      notice("策略、自动续签与代理设置已保存，下一次请求立即生效。");
     } catch (err) {
       notice("保存失败：" + err.message, true);
     } finally {
@@ -1342,11 +1529,14 @@
         bits.push(`巡检结束`);
         if (event.checked !== undefined) bits.push(`检查 ${event.checked}`);
         if (event.ok !== undefined) bits.push(`正常 ${event.ok}`);
+        if (event.renewed) bits.push(`续签 ${event.renewed}`);
         if (event.rateLimited !== undefined) bits.push(`限流 ${event.rateLimited}`);
         if (event.failed !== undefined) bits.push(`失败 ${event.failed}`);
+        if (event.deactivated) bits.push(`封禁 ${event.deactivated}`);
         if (event.skipped !== undefined) bits.push(`跳过 ${event.skipped}`);
       } else {
-        bits.push("巡检单个账号失败");
+        bits.push(event.renewed ? "巡检自动续签成功" : "巡检单个账号失败");
+        if (event.code) bits.push(event.code);
         if (event.reason) bits.push(event.reason);
       }
       return { level: event.ok === false ? "fail" : "ok", text: bits.join(" · ") };
@@ -1362,6 +1552,7 @@
       bits.push(`冷却 ${minutes >= 60 ? Math.round(minutes / 60) + " 小时" : minutes + " 分钟"}`);
     }
     if (event.code) bits.push(event.code);
+    if (typeof event.durationMs === "number") bits.push(`${(event.durationMs / 1000).toFixed(1)}s`);
     if (event.tried !== undefined) bits.push(`候选 ${event.tried} 个`);
     const level = event.ok === true ? "ok" : (event.rateLimited === true ? "warn" : "fail");
     return { level, text: bits.join(" · ") };
@@ -1490,6 +1681,7 @@
     $("refreshAllPool").addEventListener("click", () => refreshAccounts({ all: true }));
     $("cleanupInvalidPool")?.addEventListener("click", cleanupInvalidAccounts);
     $("cleanupInvalidStats")?.addEventListener("click", cleanupInvalidAccounts);
+    $("maintCancelBtn")?.addEventListener("click", cancelMaintenanceJob);
     $("syncProviders")?.addEventListener("click", syncProvidersNow);
     $("refreshLimitedQuota")?.addEventListener("click", () => refreshAccounts({ limitedOnly: true, quotaOnly: true }));
     $("refreshStatsQuota")?.addEventListener("click", () => refreshAccounts({ all: true, quotaOnly: true }));
@@ -1713,6 +1905,7 @@
     loadPendingDraft();
     loadPool();
     status();
+    void pollMaintenanceStatus({ resumeOnly: true });
   }
   setup();
 })();

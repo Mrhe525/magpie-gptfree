@@ -40,6 +40,17 @@
         <button type="button" role="tab" class="tab" aria-selected="false" data-tab="stats">额度统计</button>
         <button type="button" role="tab" class="tab" aria-selected="false" data-tab="policy">轮转策略与日志</button>
       </div>
+      <section id="maintProgressBox" class="maint-box hidden" role="status" aria-live="polite">
+        <div class="maint-head">
+          <div>
+            <strong id="maintTitle">正在执行后台检测…</strong>
+            <span id="maintMeta" class="muted tiny">0 / 0</span>
+          </div>
+          <button id="maintCancelBtn" type="button" class="btn danger small">停止任务</button>
+        </div>
+        <div class="progress-track" role="progressbar" aria-label="后台检测进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="maintProgressTrack"><div id="maintProgressFill"></div></div>
+        <div id="maintLastEvent" class="muted tiny"></div>
+      </section>
       <section id="importPanel" class="panel" role="tabpanel">
         <div id="oauthCard" class="oauth-card">
           <div class="section-head">
@@ -219,6 +230,13 @@
           </article>
         </div>
         <div id="statsHint" class="stats-hint hidden" role="status"></div>
+        <div id="errorBreakdownBox" class="error-breakdown hidden" aria-label="近期生图失败原因分布">
+          <div class="error-breakdown-head">
+            <strong>近期失败原因分布</strong>
+            <span id="errorBreakdownMeta" class="muted tiny"></span>
+          </div>
+          <div id="errorBreakdownPills" class="error-breakdown-pills"></div>
+        </div>
         <section class="daily-stats" aria-labelledby="dailyTitle">
           <div class="section-head">
             <div>
@@ -314,6 +332,8 @@
             <span>启用定时巡检</span></label>
           <label class="inline-check"><input type="checkbox" id="sweepPauseDuringImport">
             <span>批量导入进行时暂停巡检</span></label>
+          <label class="inline-check"><input type="checkbox" id="sweepAutoRenew">
+            <span>启用临期自动错峰续签（到期前自动用账密+TOTP续签，避免集中过期）</span></label>
         </div>
         <div class="policy-grid">
           <label class="proxy-label" for="sweepInterval">
@@ -324,8 +344,36 @@
             <span>跳过刚检测过的账号（分钟）</span>
             <input id="sweepStale" type="number" min="5" max="1440" step="5" inputmode="numeric">
           </label>
+          <label class="proxy-label" for="sweepRenewBeforeHours">
+            <span>提前续签窗口（小时，1–168）</span>
+            <input id="sweepRenewBeforeHours" type="number" min="1" max="168" step="1" inputmode="numeric">
+          </label>
+          <label class="proxy-label" for="sweepMaxRenewPerSweep">
+            <span>每轮最多自动续签账号数（1–50）</span>
+            <input id="sweepMaxRenewPerSweep" type="number" min="1" max="50" step="1" inputmode="numeric">
+          </label>
         </div>
         <p id="sweepHint" class="muted tiny"></p>
+
+        <div class="section-head with-top">
+          <h2>出口代理与 IP 分流</h2>
+        </div>
+        <p class="muted tiny">持久化保存无认证 <code>http(s)://</code> 代理配置，生图、续签、额度巡检统一生效。填写多条代理后开启「按账号固定绑定出口 IP」，同一账号固定走同一代理降低风控。</p>
+        <div class="policy-options">
+          <label class="inline-check"><input type="checkbox" id="proxyStickyBySlot">
+            <span>按账号槽位固定绑定出口 IP（推荐，降低封号与风控概率）</span></label>
+        </div>
+        <div class="policy-grid">
+          <label class="proxy-label" for="proxyDefault">
+            <span>默认全局代理（可选，如 http://127.0.0.1:7890）</span>
+            <input id="proxyDefault" type="url" spellcheck="false" autocomplete="off" placeholder="留空表示直连或使用下方代理池">
+          </label>
+        </div>
+        <label class="proxy-label proxy-pool-label" for="proxyPool">
+          <span>多出口代理池（每行一个无认证 http(s)://host:port，最多 64 条）</span>
+          <textarea id="proxyPool" class="proxy-textarea" rows="3" spellcheck="false" autocomplete="off" placeholder="http://10.0.0.1:8080&#10;http://10.0.0.2:8080"></textarea>
+        </label>
+        <p id="proxyHint" class="muted tiny"></p>
 
         <div class="section-head with-top">
           <h2>运行日志</h2>

@@ -287,3 +287,15 @@ footer { text-align: center; margin-top: 18px; color: var(--muted); font-size: 1
 .priority-switch input:checked ~ .switch-label { color: var(--accent); font-weight: 600 }
 .priority-switch input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 2px }
 .priority-switch.busy { opacity: .6; pointer-events: none }
+.maint-box { margin: 12px 0; padding: 12px 16px; border-radius: 12px; border: 1px solid rgba(20, 184, 138, 0.32); background: rgba(20, 184, 138, 0.06); display: flex; flex-direction: column; gap: 8px }
+.maint-box.hidden { display: none }
+.maint-head { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+.maint-head > div { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap }
+.error-breakdown { margin: 12px 0; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border, #e5e7eb); background: var(--panel-soft, rgba(15, 23, 42, 0.02)); display: flex; flex-direction: column; gap: 8px }
+.error-breakdown.hidden { display: none }
+.error-breakdown-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.error-breakdown-pills { display: flex; flex-wrap: wrap; gap: 6px }
+.error-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(239, 68, 68, 0.1); color: #b91c1c; border: 1px solid rgba(239, 68, 68, 0.2) }
+.error-pill.warn { background: rgba(245, 158, 11, 0.12); color: #b45309; border-color: rgba(245, 158, 11, 0.25) }
+.proxy-pool-label { margin-top: 10px; display: flex; flex-direction: column; gap: 6px }
+.proxy-textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border, #d1d5db); resize: vertical; min-height: 68px }
