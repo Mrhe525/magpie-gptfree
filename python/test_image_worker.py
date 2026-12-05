@@ -585,6 +585,46 @@ class ImageWorkerUnitTests(unittest.TestCase):
             client.close()
         self.assertLess(_time.monotonic() - t0, 1.0)
 
+    def test_bootstrap_cache_hits_and_invalidates_for_owned_sessions(self):
+        image_worker.invalidate_bootstrap_cache()
+        calls = []
+
+        def handler(method, url, kwargs):
+            calls.append((method, url))
+            return FakeResponse(
+                status_code=200,
+                text='<html data-build="prod-cache-test-001"><script src="https://cdn.oaistatic.com/c/test/_app.js"></script></html>',
+            )
+
+        c1 = image_worker.OpenAIWebImageClient("tok-b1", session=FakeSession(handler))
+        c1._owns_session = True
+        c1.proxy_url = "http://cache-test-proxy:8080"
+        c2 = image_worker.OpenAIWebImageClient("tok-b2", session=FakeSession(handler))
+        c2._owns_session = True
+        c2.proxy_url = "http://cache-test-proxy:8080"
+        try:
+            c1._bootstrap()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(c1.pow_data_build, "c/test/_")
+            self.assertEqual(c1.pow_script_sources, ["https://cdn.oaistatic.com/c/test/_app.js"])
+
+            # Second client with same proxy hits 15-min bootstrap cache -> no GET /
+            c2._bootstrap()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(c2.pow_data_build, "c/test/_")
+            self.assertEqual(c2.pow_script_sources, ["https://cdn.oaistatic.com/c/test/_app.js"])
+
+            # Invalidation forces a fresh GET /
+            image_worker.invalidate_bootstrap_cache(c2.proxy_url)
+            c2._bootstrap()
+            self.assertEqual(len(calls), 2)
+        finally:
+            image_worker.invalidate_bootstrap_cache(c1.proxy_url)
+            c1._owns_session = False
+            c2._owns_session = False
+            c1.close()
+            c2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

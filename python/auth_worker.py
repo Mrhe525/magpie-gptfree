@@ -72,6 +72,18 @@ def get_totp(secret: str) -> str:
     return f"{code:06d}"
 
 
+def get_totp_safe(secret: str, min_remaining_secs: float = 2.5) -> str:
+    """Avoid submitting a TOTP code right at the 30s boundary where upstream may roll over."""
+    rem = 30.0 - (time.time() % 30.0)
+    if 0.0 < rem < min_remaining_secs:
+        time.sleep(rem + 0.15)
+    return get_totp(secret)
+
+
+_LOCAL_PROXY_CACHE: dict[str, float | str] = {"ts": 0.0, "val": ""}
+_LOCAL_PROXY_TTL = 60.0
+
+
 def resolve_proxy(custom_proxy: str = "") -> str:
     """Resolve proxy like the DSH worker: explicit value then environment/system."""
     if custom_proxy and str(custom_proxy).strip():
@@ -80,15 +92,24 @@ def resolve_proxy(custom_proxy: str = "") -> str:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    # Check if common local proxy ports are listening
+    if os.environ.get("MAGPIE_GPTFREE_NO_LOCAL_PROXY_PROBE", "").strip().lower() in ("1", "true", "yes"):
+        return ""
+    now_mono = time.monotonic()
+    if now_mono - float(_LOCAL_PROXY_CACHE["ts"]) < _LOCAL_PROXY_TTL and float(_LOCAL_PROXY_CACHE["ts"]) > 0:
+        return str(_LOCAL_PROXY_CACHE["val"])
+    # Check if common local proxy ports are listening (cached for 60s)
     import socket
+    found = ""
     for port in (7890, 7897, 10809, 10808):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.15):
-                return f"http://127.0.0.1:{port}"
+                found = f"http://127.0.0.1:{port}"
+                break
         except OSError:
             continue
-    return ""
+    _LOCAL_PROXY_CACHE["ts"] = now_mono
+    _LOCAL_PROXY_CACHE["val"] = found
+    return found
 
 
 def _extract_auth_error_code(raw_text: str) -> str:
@@ -124,12 +145,37 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
     platform_oauth_redirect_uri = "https://platform.openai.com/auth/callback"
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 
-    session_kwargs = {"impersonate": "chrome110", "verify": False}
+    session_kwargs = {"impersonate": "chrome110", "verify": True}
     proxy_url = resolve_proxy(proxy)
     if proxy_url:
         session_kwargs["proxy"] = proxy_url
 
     session = requests.Session(**session_kwargs)
+    try:
+        return _login_with_session(
+            session, email, password, totp_secret,
+            auth_base, platform_oauth_audience, platform_auth0_client,
+            platform_oauth_client_id, platform_oauth_redirect_uri, user_agent,
+        )
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _login_with_session(
+    session,
+    email: str,
+    password: str,
+    totp_secret: str,
+    auth_base: str,
+    platform_oauth_audience: str,
+    platform_auth0_client: str,
+    platform_oauth_client_id: str,
+    platform_oauth_redirect_uri: str,
+    user_agent: str,
+) -> dict:
     device_id = str(uuid.uuid4())
     code_verifier, code_challenge = generate_pkce()
 
@@ -231,7 +277,7 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
                 return {"ok": False, "error": "mfa_challenge_requires_totp_secret", "detail": login_data}
 
             try:
-                totp_code = get_totp(totp_secret)
+                totp_code = get_totp_safe(totp_secret)
             except binascii.Error:
                 return {"ok": False, "error": "invalid_totp_secret_base32", "detail": "TOTP secret is not valid Base32"}
             except Exception as e:

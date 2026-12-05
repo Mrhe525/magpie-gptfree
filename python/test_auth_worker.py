@@ -44,6 +44,34 @@ class AuthWorkerTests(unittest.TestCase):
         with self.assertRaises(binascii.Error):
             auth_worker.get_totp("!!!not-base32!!!")
 
+    def test_get_totp_safe_waits_near_30s_boundary(self):
+        rfc_seed = "gezd gn bv gy3t qojq gezd gn bv gy3t qojq"
+        # Near rollover (t=29.0 -> 1.0s left < 2.5s): must sleep past boundary before computing
+        with mock.patch.object(auth_worker.time, "time", side_effect=[29.0, 30.2]), \
+             mock.patch.object(auth_worker.time, "sleep") as m_sleep:
+            code = auth_worker.get_totp_safe(rfc_seed)
+            self.assertEqual(len(code), 6)
+            self.assertTrue(code.isdigit())
+            m_sleep.assert_called_once()
+            self.assertAlmostEqual(m_sleep.call_args[0][0], 1.15, places=2)
+
+        # Plenty of time left (t=10.0 -> 20s left): must not sleep
+        with mock.patch.object(auth_worker.time, "time", return_value=10.0), \
+             mock.patch.object(auth_worker.time, "sleep") as m_sleep:
+            code = auth_worker.get_totp_safe(rfc_seed)
+            self.assertEqual(len(code), 6)
+            m_sleep.assert_not_called()
+
+    def test_resolve_proxy_honors_no_local_probe_and_explicit(self):
+        self.assertEqual(
+            auth_worker.resolve_proxy("http://10.0.0.1:8080"),
+            "http://10.0.0.1:8080",
+        )
+        with mock.patch.dict("os.environ", {"MAGPIE_GPTFREE_NO_LOCAL_PROXY_PROBE": "1"}, clear=True), \
+             mock.patch("socket.create_connection") as m_sock:
+            self.assertEqual(auth_worker.resolve_proxy(""), "")
+            m_sock.assert_not_called()
+
     def test_parse_jwt_payload(self):
         payload = {"sub": "user-1", "exp": 1900000000}
         b64 = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii").rstrip("=")

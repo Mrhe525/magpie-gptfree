@@ -262,6 +262,21 @@ class ConversationState:
     turn_use_case: str = ""
 
 
+_LOCAL_PROXY_LOCK = threading.Lock()
+_LOCAL_PROXY_CACHE: Dict[str, Any] = {"ts": 0.0, "val": ""}
+_LOCAL_PROXY_TTL_SECS = 60.0
+
+_BOOTSTRAP_CACHE_LOCK = threading.Lock()
+_BOOTSTRAP_CACHE: Dict[str, tuple[float, list[str], str]] = {}
+_BOOTSTRAP_TTL_SECS = 900.0
+
+
+def invalidate_bootstrap_cache(proxy_url: str = "") -> None:
+    key = str(proxy_url or "").strip() or "direct"
+    with _BOOTSTRAP_CACHE_LOCK:
+        _BOOTSTRAP_CACHE.pop(key, None)
+
+
 def resolve_proxy(custom_proxy: str = "") -> str:
     if custom_proxy and str(custom_proxy).strip():
         return str(custom_proxy).strip()
@@ -269,13 +284,24 @@ def resolve_proxy(custom_proxy: str = "") -> str:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
+    if os.environ.get("MAGPIE_GPTFREE_NO_LOCAL_PROXY_PROBE", "").strip().lower() in ("1", "true", "yes"):
+        return ""
+    now_mono = time.monotonic()
+    with _LOCAL_PROXY_LOCK:
+        if _LOCAL_PROXY_CACHE["ts"] > 0 and now_mono - _LOCAL_PROXY_CACHE["ts"] < _LOCAL_PROXY_TTL_SECS:
+            return str(_LOCAL_PROXY_CACHE["val"])
+    found = ""
     for port in (7890, 7897, 10809, 10808):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.15):
-                return f"http://127.0.0.1:{port}"
+                found = f"http://127.0.0.1:{port}"
+                break
         except OSError:
             continue
-    return ""
+    with _LOCAL_PROXY_LOCK:
+        _LOCAL_PROXY_CACHE["ts"] = now_mono
+        _LOCAL_PROXY_CACHE["val"] = found
+    return found
 
 
 def _sanitize_error_text(text: str, limit: int = 300) -> str:
@@ -1229,7 +1255,16 @@ class OpenAIWebImageClient:
             "checked_at": int(time.time()),
         }
 
-    def _bootstrap(self) -> None:
+    def _bootstrap(self, *, force: bool = False) -> None:
+        cache_key = (self.proxy_url or "direct") if self._owns_session else ""
+        if cache_key and not force:
+            now_mono = time.monotonic()
+            with _BOOTSTRAP_CACHE_LOCK:
+                hit = _BOOTSTRAP_CACHE.get(cache_key)
+                if hit and now_mono - hit[0] < _BOOTSTRAP_TTL_SECS:
+                    self.pow_script_sources = list(hit[1])
+                    self.pow_data_build = hit[2]
+                    return
         response = self.session.get(
             self.base_url + "/",
             headers=self._bootstrap_headers(),
@@ -1239,8 +1274,21 @@ class OpenAIWebImageClient:
         self.pow_script_sources, self.pow_data_build = parse_pow_resources(getattr(response, "text", "") or "")
         if not self.pow_script_sources:
             self.pow_script_sources = [DEFAULT_POW_SCRIPT]
+        if cache_key:
+            with _BOOTSTRAP_CACHE_LOCK:
+                _BOOTSTRAP_CACHE[cache_key] = (time.monotonic(), list(self.pow_script_sources), self.pow_data_build)
 
     def _get_chat_requirements(self) -> ChatRequirements:
+        try:
+            return self._get_chat_requirements_once()
+        except UpstreamHTTPError as exc:
+            if self._owns_session and exc.status_code in (403, 502):
+                invalidate_bootstrap_cache(self.proxy_url)
+                self._bootstrap(force=True)
+                return self._get_chat_requirements_once()
+            raise
+
+    def _get_chat_requirements_once(self) -> ChatRequirements:
         base = "/backend-api/sentinel/chat-requirements"
         p_token = build_legacy_requirements_token(self.user_agent, self.pow_script_sources, self.pow_data_build)
 
