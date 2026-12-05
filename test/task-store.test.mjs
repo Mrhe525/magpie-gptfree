@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { createTaskStore, setTaskExecutor } from '../lib/task-store.mjs';
+import { CODEX_BASE, poolFetch } from '../lib/codex-pool.mjs';
 
 const image = { b64_json: Buffer.from('private pixels').toString('base64'), media_type: 'image/png' };
 async function fixture(t, options = {}) {
@@ -181,4 +182,47 @@ test('prune caps completed task directories at maxTasks while keeping active tas
   assert.ok(remaining.includes(finishedIds[4]));
   assert.equal(remaining.length, 3);
   assert.equal((await store.list()).length, 3);
+});
+
+test('image multi-account failover with active taskStore transitions slot cleanly without 507', async t => {
+  const root = await mkdtemp(resolve('.task-failover-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = createTaskStore({ root });
+  t.after(() => store.close());
+  const makeJwt = (email) => [
+    Buffer.from('{"alg":"RS256"}').toString('base64url'),
+    Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, email })).toString('base64url'),
+    'sig',
+  ].join('.');
+  const accounts = [
+    { email: 'failover-a@example.com', accessToken: makeJwt('failover-a@example.com') },
+    { email: 'failover-b@example.com', accessToken: makeJwt('failover-b@example.com') },
+  ];
+  const seen = [];
+  const res = await poolFetch(`${CODEX_BASE}/images/generations`, {
+    method: 'POST',
+    body: JSON.stringify({ model: 'gpt-image-2.6', prompt: 'a red apple', n: 1 }),
+  }, {
+    read: async () => accounts,
+    taskStore: store,
+    runWorker: async (payload) => {
+      seen.push(payload.access_token);
+      if (seen.length === 1) {
+        return { ok: false, http_status: 429, error_code: 'image_quota_exhausted', retry_after: 60 };
+      }
+      return {
+        ok: true,
+        created: Math.floor(Date.now() / 1000),
+        data: [{ b64_json: image.b64_json, media_type: 'image/png' }],
+      };
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seen.length, 2);
+  const body = await res.json();
+  assert.equal(body.data?.[0]?.b64_json, image.b64_json);
+  const listed = await store.list();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].status, 'complete');
+  assert.equal(listed[0].items[0].previousAttempts.length, 1);
 });

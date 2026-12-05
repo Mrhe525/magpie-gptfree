@@ -840,5 +840,121 @@ test("GUI supports masked CSV/TXT account export and Webhook test alerts", async
   }
 });
 
+test("GUI supports proxy connectivity test, batch account actions, encrypted backup/restore, and search controls", async () => {
+  const tokA = future();
+  const tokB = future();
+  const records = [
+    { email: "batch-a@example.com", password: "pwA", totp: seed, accessToken: tokA },
+    { email: "batch-b@example.com", password: "pwB", totp: seed, accessToken: tokB },
+  ];
+  let testedProxies = null;
+  let syncCalls = 0;
+  const h = await harness({
+    poolRead: async () => records.slice(),
+    poolWrite: async (acc) => {
+      const idx = records.findIndex((r) => r.email === acc.email);
+      if (idx >= 0) records[idx] = acc;
+      else records.push(acc);
+    },
+    poolRemove: async (email) => {
+      const idx = records.findIndex((r) => r.email === email);
+      if (idx >= 0) records.splice(idx, 1);
+    },
+    onPoolChange: async () => {
+      syncCalls++;
+      return { connected: records.length > 0, count: records.length };
+    },
+    refreshAccount: async () => ({ ok: true, status: "valid", renewed: false }),
+    probeQuota: async () => ({ ok: true, imageQuota: 10, rateLimited: false }),
+    proxyTester: async (list) => {
+      testedProxies = list;
+      return list.map((p) => ({
+        proxy: p.replace(/:[^:@/]+@/, ":***@"),
+        ok: true,
+        status: 200,
+        latencyMs: 42,
+        coolingDown: false,
+        error: "",
+      }));
+    },
+  });
+  try {
+    // 1. Verify new UI elements exist in dashboard HTML
+    for (const id of [
+      "poolSearchInput", "statsSearchInput", "logSearchInput",
+      "poolBatchBar", "testProxyBtn", "backupPassphrase", "exportBackupBtn", "restoreBackupBtn",
+    ]) {
+      assert.ok(h.html.includes(`id="${id}"`), `HTML missing #${id}`);
+    }
+
+    // 2. Proxy test endpoint rehydrates masked encrypted proxy without leaking password
+    await h.api("settings", {
+      proxy: {
+        defaultProxy: "socks5h://u1:supersecretpw@10.0.0.1:1080",
+        proxyPool: ["http://10.0.0.2:8080"],
+        stickyBySlot: true,
+      },
+    });
+    const proxyRes = await h.api("proxy/test", {
+      defaultProxy: "socks5h://u1:***@10.0.0.1:1080",
+      proxyPool: ["http://10.0.0.2:8080"],
+      stickyBySlot: true,
+    });
+    assert.equal(proxyRes.status, 200);
+    assert.deepEqual(testedProxies, ["socks5h://u1:supersecretpw@10.0.0.1:1080", "http://10.0.0.2:8080"]);
+    assert.equal(proxyRes.json.results.length, 2);
+    assert.ok(!JSON.stringify(proxyRes.json).includes("supersecretpw"));
+
+    // 3. Encrypted backup export + restore
+    const badExport = await h.api("backup/export", { passphrase: "123" });
+    assert.equal(badExport.status, 400);
+    const exported = await h.api("backup/export", { passphrase: "backup-pass-1234" });
+    assert.equal(exported.status, 200);
+    assert.equal(exported.json.accountCount, 2);
+    assert.ok(!exported.json.backup.includes("supersecretpw"));
+    assert.ok(!exported.json.backup.includes("pwA"));
+
+    // 4. Batch priority_on, priority_off, refresh (202 async), and remove
+    const list1 = (await h.api("accounts")).json.accounts;
+    const ids = list1.map((a) => a.id);
+    const pOn = await h.api("accounts/batch", { action: "priority_on", ids });
+    assert.equal(pOn.status, 200);
+    assert.equal(pOn.json.priorityCount, 2);
+
+    const pOff = await h.api("accounts/batch", { action: "priority_off", ids: [ids[0]] });
+    assert.equal(pOff.status, 200);
+    assert.equal(pOff.json.priorityCount, 1);
+
+    const bRef = await h.api("accounts/batch", { action: "refresh", ids: [ids[0]] });
+    assert.equal(bRef.status, 202);
+    let mState;
+    for (let i = 0; i < 40; i++) {
+      mState = (await h.api("maintenance/status")).json;
+      if (mState.state === "completed") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(mState.state, "completed");
+    assert.equal(mState.total, 1);
+
+    const bRem = await h.api("accounts/batch", { action: "remove", ids });
+    assert.equal(bRem.status, 200);
+    assert.equal(bRem.json.affected, 2);
+    assert.equal(records.length, 0);
+
+    // 5. Restore from encrypted backup recovers both accounts and syncs provider
+    const badRestore = await h.api("backup/restore", { passphrase: "wrong-pass-9999", backup: exported.json.backup });
+    assert.equal(badRestore.status, 400);
+
+    const restored = await h.api("backup/restore", { passphrase: "backup-pass-1234", backup: exported.json.backup });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.json.restoredAccounts, 2);
+    assert.equal(restored.json.restoredProxy, true);
+    assert.equal(records.length, 2);
+    assert.ok(syncCalls >= 2);
+  } finally {
+    await h.close();
+  }
+});
+
 
 

@@ -20,12 +20,18 @@ import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
 import { createGuiService } from "../lib/gui-service.mjs";
 import {
+  isProxyCoolingDown,
   maskProxyUrl,
   mergeProxyPatchWithVault,
   readProxyVault,
+  recordProxyOutcome,
+  resetProxyHealthForTest,
   resolveVaultAccountProxy,
+  testProxyEndpoints,
   writeProxyVault,
 } from "../lib/proxy-vault.mjs";
+import { exportEncryptedBackup, parseEncryptedBackup, validateBackupPassphrase } from "../lib/pool-backup.mjs";
+import { appendPoolEvent, publicPoolEvent } from "../lib/pool-event.mjs";
 import {
   evaluateAndSendAlert,
   formatWebhookPayload,
@@ -807,6 +813,114 @@ test("lock-free cached listPool stays immediately coherent across upsertPool and
     assert.equal(r3[0].accessToken, "t2");
     await removePool("u1@example.com", { root: dir });
     assert.deepEqual(await listPool({ root: dir }), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("proxy circuit breaker trips after 3 failures, fails over to healthy pool proxy, and recovers", async () => {
+  resetProxyHealthForTest();
+  const p1 = "http://user1:secret1@10.0.0.1:8080";
+  const p2 = "http://user2:secret2@10.0.0.2:8080";
+  const vault = { defaultProxy: "", proxyPool: [p1, p2], stickyBySlot: true };
+  try {
+    const email = "breaker-test@example.com";
+    const initial = resolveVaultAccountProxy(vault, null, email);
+    const other = initial === p1 ? p2 : p1;
+    const now = Date.now();
+
+    // 2 failures do not trip yet
+    recordProxyOutcome(initial, false, now);
+    recordProxyOutcome(initial, false, now + 100);
+    assert.equal(isProxyCoolingDown(initial, now + 200), false);
+    assert.equal(resolveVaultAccountProxy(vault, null, email, "", now + 200), initial);
+
+    // 3rd consecutive failure trips 5-minute circuit breaker -> fails over to other healthy proxy
+    recordProxyOutcome(initial, false, now + 300);
+    assert.equal(isProxyCoolingDown(initial, now + 400), true);
+    assert.equal(resolveVaultAccountProxy(vault, null, email, "", now + 400), other);
+
+    // After 5 min cooldown expires -> healthy again
+    assert.equal(isProxyCoolingDown(initial, now + 5 * 60_000 + 400), false);
+
+    // Recording a success immediately clears cooldown
+    recordProxyOutcome(initial, true, now + 2000);
+    assert.equal(isProxyCoolingDown(initial, now + 2000), false);
+
+    // testProxyEndpoints masks credentials and reports status + latency
+    const probeResults = await testProxyEndpoints([p1, p2], {
+      fetcher: async (_url, opts) => {
+        if (opts?.proxy === p1) return new Response("ok", { status: 200 });
+        throw new Error("ECONNREFUSED secret2");
+      },
+    });
+    assert.equal(probeResults.length, 2);
+    assert.equal(probeResults[0].ok, true);
+    assert.equal(probeResults[0].proxy, "http://user1:***@10.0.0.1:8080");
+    assert.equal(probeResults[1].ok, false);
+    assert.ok(!JSON.stringify(probeResults).includes("secret1"));
+    assert.ok(!JSON.stringify(probeResults).includes("secret2"));
+  } finally {
+    resetProxyHealthForTest();
+  }
+});
+
+test("encrypted backup round-trips accounts, proxies, and settings without leaking plaintext", () => {
+  assert.ok(validateBackupPassphrase("short").error);
+  const raw = exportEncryptedBackup({
+    accounts: [
+      { email: "Alice@Example.com", password: "pw-super-secret", totp: "JBSWY3DPEHPK3PXP", accessToken: "tok-123" },
+    ],
+    proxyVault: {
+      defaultProxy: "socks5h://u:proxy-secret@10.0.0.1:1080",
+      proxyPool: ["http://10.0.0.2:8080"],
+      stickyBySlot: true,
+    },
+    settings: { rotation: { strategy: "quotaFirst" } },
+    passphrase: "my-strong-passphrase",
+  });
+  assert.ok(!raw.includes("pw-super-secret"));
+  assert.ok(!raw.includes("proxy-secret"));
+  assert.ok(!raw.includes("tok-123"));
+  assert.ok(!raw.includes("alice@example.com"));
+
+  assert.throws(() => parseEncryptedBackup(raw, "wrong-passphrase"), /解密失败/);
+  assert.throws(() => parseEncryptedBackup(raw, "short"), /至少需要/);
+
+  const restored = parseEncryptedBackup(raw, "my-strong-passphrase");
+  assert.equal(restored.accounts.length, 1);
+  assert.equal(restored.accounts[0].email, "alice@example.com");
+  assert.equal(restored.accounts[0].password, "pw-super-secret");
+  assert.equal(restored.proxyVault.defaultProxy, "socks5h://u:proxy-secret@10.0.0.1:1080");
+  assert.equal(restored.settings.rotation.strategy, "quotaFirst");
+});
+
+test("unified appendPoolEvent and publicPoolEvent support text_call and expanded codes without secrets", async () => {
+  const dir = await tempDir("pool-event-unified");
+  const file = join(dir, "pool-events.jsonl");
+  try {
+    const pub = publicPoolEvent({
+      t: "2026-12-05T08:00:00.000Z",
+      event: "text_call",
+      slot: "s0123456789",
+      ok: false,
+      status: 502,
+      code: "proxy_error",
+      durationMs: 123,
+      email: "secret@example.com",
+    });
+    assert.equal(pub.event, "text_call");
+    assert.equal(pub.code, "proxy_error");
+    assert.equal(pub.email, undefined);
+
+    await Promise.all([
+      appendPoolEvent({ event: "text_call", ok: true, status: 200, slot: "s1111111111" }, { file }),
+      appendPoolEvent({ event: "image_call", ok: false, status: 499, code: "cancelled", slot: "s2222222222" }, { file }),
+    ]);
+    const lines = (await readFile(file, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.deepEqual(lines.map((l) => l.event).sort(), ["image_call", "text_call"]);
+    assert.equal(lines.find((l) => l.event === "image_call").code, "cancelled");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

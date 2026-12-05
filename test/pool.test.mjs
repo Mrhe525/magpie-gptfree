@@ -321,3 +321,66 @@ test("expired-token reauthentication refuses unverified Platform OAuth tokens", 
     save: async () => { throw Error("must not save rejected token"); },
   }), /不能用于当前 Magpie 模型接口/);
 });
+
+test("Codex /responses fails over to next healthy account on 502 and on 429 when codexFailover is enabled", async () => {
+  const a1 = { email: "codex1@example.com", password: "p", totp: seed, accessToken: jwt(3600, "codex1@example.com") };
+  const a2 = { email: "codex2@example.com", password: "p", totp: seed, accessToken: jwt(3600, "codex2@example.com") };
+
+  // 1. Upstream 502 fails over automatically to second healthy account
+  const seen502 = [];
+  const res502 = await poolFetch(CODEX_BASE + "/responses",
+    { body: '{"model":"gpt-6","input":"hi"}', method: "POST" },
+    {
+      read: async () => [a1, a2],
+      fetcher: async (_url, init) => {
+        const auth = init.headers.get("authorization");
+        seen502.push(auth);
+        return seen502.length === 1
+          ? new Response("bad gateway", { status: 502 })
+          : new Response("data: ok-from-2\n\n", { status: 200 });
+      },
+    });
+  assert.equal(res502.status, 200);
+  assert.equal(seen502.length, 2);
+
+  // 2. Explicit codexFailover=true (matching production skipRateLimited=true) fails over on 429
+  const seen429 = [];
+  const res429 = await poolFetch(CODEX_BASE + "/responses",
+    { body: '{"model":"gpt-6","input":"hi"}', method: "POST" },
+    {
+      read: async () => [a1, a2],
+      codexFailover: true,
+      fetcher: async (_url, init) => {
+        const auth = init.headers.get("authorization");
+        seen429.push(auth);
+        return seen429.length === 1
+          ? new Response("limited", { status: 429 })
+          : new Response("data: recovered\n\n", { status: 200 });
+      },
+    });
+  assert.equal(res429.status, 200);
+  assert.equal(seen429.length, 2);
+});
+
+test("renewAccount executes up to 3 accounts concurrently instead of strictly serially", async () => {
+  const accounts = [1, 2, 3].map((i) => ({
+    email: `par${i}@example.com`,
+    password: "p",
+    totp: seed,
+    accessToken: jwt(-100, `par${i}@example.com`),
+  }));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  await Promise.all(accounts.map((acc) => renewAccount(acc, {
+    authenticate: async (a) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 40));
+      inFlight--;
+      return { tokens: { access: jwt(3600, a.email) } };
+    },
+    verify: async () => ({ accepted: true }),
+    save: async () => {},
+  })));
+  assert.equal(maxInFlight, 3);
+});
