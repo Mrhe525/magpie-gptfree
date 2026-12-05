@@ -162,6 +162,7 @@
           <div class="pool-actions">
             <button id="refreshAllPool" type="button" class="btn primary small">全部检测 / 刷新授权</button>
             <button id="cleanupInvalidPool" type="button" class="btn secondary small" title="检测失效/封禁账号，仅自动移除 OpenAI 明确返回 account_deactivated 的废号">检测清理失效号</button>
+            <button id="exportPoolBtn" type="button" class="btn secondary small" title="导出脱敏账号状态清单（CSV，不含密码与 Token）">导出清单</button>
             <button id="syncProviders" type="button" class="btn secondary small">同步到 Providers</button>
             <button id="refreshAccounts" type="button" class="btn secondary small">刷新列表</button>
             <button id="goOAuth" type="button" class="btn secondary small">+ 网页登录授权</button>
@@ -178,7 +179,7 @@
 
       <section id="tasksPanel" class="panel hidden" role="tabpanel">
         <div class="section-head"><h2>任务记录</h2><button type="button" id="refreshTasks">刷新</button></div>
-        <p>任务记录保留 7 天。图片暂存 24 小时，总容量 256 MiB，超额时优先清理最早结束的任务。补做输入保留 30 分钟。</p>
+        <p>任务记录保留 7 天（最多 300 条）。图片暂存 24 小时，总容量 256 MiB，超额时优先清理最早结束的任务。补做输入保留 30 分钟。</p>
         <p id="taskAggregate" aria-live="polite"></p>
         <div id="taskRows" aria-live="polite"></div>
       </section>
@@ -187,6 +188,7 @@
           <h2>生图额度统计</h2>
           <div class="pool-actions">
             <button id="cleanupInvalidStats" type="button" class="btn secondary small" title="检测失效/封禁账号，仅自动移除 OpenAI 明确返回 account_deactivated 的废号">检测清理失效号</button>
+            <button id="exportStatsBtn" type="button" class="btn secondary small" title="导出当前筛选范围的脱敏账号状态清单（CSV，不含密码与 Token）">导出清单</button>
             <button id="refreshLimitedQuota" type="button" class="btn secondary small">一键检测限流账号</button>
             <button id="refreshStatsQuota" type="button" class="btn primary small">刷新全部额度</button>
             <button id="reloadStats" type="button" class="btn secondary small">重新读取</button>
@@ -279,6 +281,7 @@
           <h2>账号额度明细</h2>
           <div class="stats-table-tools">
             <span id="statsTableSub" class="muted tiny">点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度</span>
+            <button id="statsProblematicBtn" class="btn secondary small" type="button" data-stats-filter="problematic" aria-pressed="false" title="筛选失败率≥40%、Token 24小时内临期、待续期或异常账号">异常 / 临期 (0)</button>
             <button id="statsQuotaSortBtn" class="btn secondary small" type="button">剩余额度排序：从高到低 ↓</button>
           </div>
         </div>
@@ -358,22 +361,55 @@
         <div class="section-head with-top">
           <h2>出口代理与 IP 分流</h2>
         </div>
-        <p class="muted tiny">持久化保存无认证 <code>http(s)://</code> 代理配置，生图、续签、额度巡检统一生效。填写多条代理后开启「按账号固定绑定出口 IP」，同一账号固定走同一代理降低风控。</p>
+        <p class="muted tiny">支持无认证/带账号密码的 <code>http(s)://</code> 与 <code>socks5(h)://</code> 代理（含认证或 SOCKS5 地址自动使用本机主密钥 AES-256-GCM 加密存至 <code>proxy-vault.enc.json</code>，界面仅展示脱敏掩码）。生图、对话、续签、巡检统一生效。</p>
         <div class="policy-options">
           <label class="inline-check"><input type="checkbox" id="proxyStickyBySlot">
             <span>按账号槽位固定绑定出口 IP（推荐，降低封号与风控概率）</span></label>
         </div>
         <div class="policy-grid">
           <label class="proxy-label" for="proxyDefault">
-            <span>默认全局代理（可选，如 http://127.0.0.1:7890）</span>
-            <input id="proxyDefault" type="url" spellcheck="false" autocomplete="off" placeholder="留空表示直连或使用下方代理池">
+            <span>默认全局代理（可选，支持 http(s):// 或 socks5(h)://user:pass@host:port）</span>
+            <input id="proxyDefault" type="text" spellcheck="false" autocomplete="off" placeholder="留空表示直连或使用下方代理池">
           </label>
         </div>
         <label class="proxy-label proxy-pool-label" for="proxyPool">
-          <span>多出口代理池（每行一个无认证 http(s)://host:port，最多 64 条）</span>
-          <textarea id="proxyPool" class="proxy-textarea" rows="3" spellcheck="false" autocomplete="off" placeholder="http://10.0.0.1:8080&#10;http://10.0.0.2:8080"></textarea>
+          <span>多出口代理池（每行一个 http(s):// 或 socks5(h):// 地址，最多 64 条）</span>
+          <textarea id="proxyPool" class="proxy-textarea" rows="3" spellcheck="false" autocomplete="off" placeholder="http://10.0.0.1:8080&#10;socks5h://user:pass@10.0.0.2:1080"></textarea>
         </label>
         <p id="proxyHint" class="muted tiny"></p>
+
+        <div class="section-head with-top">
+          <h2>低水位与封禁 Webhook 告警</h2>
+          <div class="pool-actions">
+            <button id="testAlertBtn" type="button" class="btn secondary small">发送测试告警</button>
+          </div>
+        </div>
+        <p class="muted tiny">定时巡检后自动检查可用账号数、剩余总额度与封禁失效号；支持飞书、钉钉、企业微信、Discord 及通用 JSON Webhook，仅推送脱敏计数摘要，绝不含账号凭证。</p>
+        <div class="policy-options">
+          <label class="inline-check"><input type="checkbox" id="alertsEnabled">
+            <span>启用低水位与异常自动告警</span></label>
+          <label class="inline-check"><input type="checkbox" id="alertsOnDeactivated">
+            <span>检测到封禁失效号（<code>account_deactivated</code>）时立即告警</span></label>
+        </div>
+        <div class="policy-grid">
+          <label class="proxy-label" for="alertsWebhookUrl">
+            <span>Webhook 地址（飞书 / 钉钉 / 企业微信 / Discord / 通用 HTTP(S)）</span>
+            <input id="alertsWebhookUrl" type="url" spellcheck="false" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+          </label>
+          <label class="proxy-label" for="alertsMinActive">
+            <span>可用账号最低水位（0 = 不告警）</span>
+            <input id="alertsMinActive" type="number" min="0" max="1000" step="1" inputmode="numeric">
+          </label>
+          <label class="proxy-label" for="alertsMinQuota">
+            <span>剩余生图总额度最低水位（0 = 不告警）</span>
+            <input id="alertsMinQuota" type="number" min="0" max="100000" step="10" inputmode="numeric">
+          </label>
+          <label class="proxy-label" for="alertsCooldownMinutes">
+            <span>防刷屏冷却间隔（分钟，5–1440）</span>
+            <input id="alertsCooldownMinutes" type="number" min="5" max="1440" step="5" inputmode="numeric">
+          </label>
+        </div>
+        <p id="alertsHint" class="muted tiny"></p>
 
         <div class="section-head with-top">
           <h2>运行日志</h2>

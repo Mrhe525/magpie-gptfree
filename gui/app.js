@@ -640,20 +640,88 @@
     all: "当前账号",
     available: "可用账号",
     limited: "限流账号",
+    problematic: "异常 / 临期账号",
   };
-  function syncStatsControls(totalCount, visibleCount) {
+  function isProblematicAccount(account) {
+    if (!account) return false;
+    if (account.deactivated === true) return true;
+    if (account.state === "needs_renew" || account.state === "error" || account.state === "cooldown") return true;
+    if (account.tokenState && account.tokenState !== "unexpired_unverified") return true;
+    if (typeof account.tokenExpiresInHours === "number" && account.tokenExpiresInHours <= 24) return true;
+    const totalCalls = (account.successCalls || 0) + (account.failCalls || 0);
+    if (totalCalls >= 5 && typeof account.successRate === "number" && account.successRate < 60) return true;
+    return false;
+  }
+  function formatExpiryBadge(account) {
+    if (typeof account?.tokenExpiresInHours !== "number" || !Number.isFinite(account.tokenExpiresInHours)) {
+      return null;
+    }
+    const hrs = account.tokenExpiresInHours;
+    if (hrs <= 0) return { cls: "expiry-expired", text: "Token 已过期", title: account.tokenExpiresAt ? formatTime(account.tokenExpiresAt, "过期于 ") : "" };
+    if (hrs <= 24) return { cls: "expiry-soon", text: `临期 ${Math.max(1, Math.round(hrs))}h`, title: account.tokenExpiresAt ? formatTime(account.tokenExpiresAt, "到期于 ") : "" };
+    const days = Math.floor(hrs / 24);
+    if (hrs <= 72) return { cls: "expiry-soon", text: `剩 ${days} 天`, title: account.tokenExpiresAt ? formatTime(account.tokenExpiresAt, "到期于 ") : "" };
+    return { cls: "neutral", text: `剩 ${days} 天`, title: account.tokenExpiresAt ? formatTime(account.tokenExpiresAt, "到期于 ") : "" };
+  }
+  async function exportAccounts(scope = "all", format = "csv") {
+    try {
+      const url = `api/accounts/export?scope=${encodeURIComponent(scope)}&format=${encodeURIComponent(format)}`;
+      const res = await fetch(url, {
+        headers: { "X-GPTFree-Session": session },
+        cache: "no-store",
+        credentials: "omit",
+      });
+      if (!res.ok) {
+        let msg = "导出失败";
+        try { msg = (await res.json())?.error || msg; } catch {}
+        throw new Error(msg);
+      }
+      const text = await res.text();
+      const count = res.headers.get("X-Export-Count") || "";
+      const filename = `gpt-pool-${scope}-${new Date().toISOString().slice(0, 10)}.${format}`;
+      let downloaded = false;
+      try {
+        const blob = new Blob([text], { type: format === "txt" ? "text/plain;charset=utf-8" : "text/csv;charset=utf-8" });
+        const link = el("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+        downloaded = true;
+      } catch {}
+      if (!downloaded && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        notice(`已复制脱敏清单到剪贴板${count ? `（共 ${count} 条）` : ""}`);
+        return;
+      }
+      notice(`已导出脱敏账号清单 ${filename}${count ? `（共 ${count} 条，不含密码与 Token）` : ""}`);
+    } catch (err) {
+      notice("导出失败：" + err.message, true);
+    }
+  }
+  function syncStatsControls(totalCount, visibleCount, problematicCount = 0) {
     const cards = document.querySelectorAll("#statsCards [data-stats-filter]");
     for (const card of cards) {
       const selected = card.dataset.statsFilter === statsFilter;
       card.classList.toggle("is-selected", selected);
       card.setAttribute("aria-pressed", selected ? "true" : "false");
     }
+    const probBtn = $("statsProblematicBtn");
+    if (probBtn) {
+      const selected = statsFilter === "problematic";
+      probBtn.classList.toggle("is-active-filter", selected);
+      probBtn.setAttribute("aria-pressed", selected ? "true" : "false");
+      probBtn.textContent = `异常 / 临期 (${problematicCount})`;
+    }
     const sortLabels = {
-      none: "剩余额度排序：默认 ↕",
+      none: "排序：默认 ↕",
       desc: "剩余额度排序：从高到低 ↓",
       asc: "剩余额度排序：从低到高 ↑",
+      failRate: "排序：失败率最高 ↓",
     };
-    const sortIcons = { none: "↕", desc: "↓", asc: "↑" };
+    const sortIcons = { none: "↕", desc: "↓", asc: "↑", failRate: "!" };
     if ($("statsQuotaSortBtn")) {
       $("statsQuotaSortBtn").textContent = sortLabels[statsQuotaSort] || sortLabels.none;
     }
@@ -673,12 +741,29 @@
     const list = Array.isArray(accounts) ? accounts : [];
     const filtered = list.filter((account) => {
       if (statsFilter === "all") return true;
+      if (statsFilter === "problematic") return isProblematicAccount(account);
       const status = accountQuotaStatus(account);
       if (statsFilter === "available") return status === "available";
       if (statsFilter === "limited") return status === "limited";
       return true;
     });
     if (statsQuotaSort === "none") return filtered;
+    if (statsQuotaSort === "failRate") {
+      const failMetrics = (account) => {
+        const s = Number(account.successCalls || 0);
+        const f = Number(account.failCalls || 0);
+        const tot = s + f;
+        return { tot, failRate: tot > 0 ? f / tot : -1, fails: f };
+      };
+      return filtered
+        .map((account, index) => ({ account, index, ...failMetrics(account) }))
+        .sort((a, b) => {
+          if (a.failRate !== b.failRate) return b.failRate - a.failRate;
+          if (a.fails !== b.fails) return b.fails - a.fails;
+          return a.index - b.index;
+        })
+        .map((entry) => entry.account);
+    }
     const quotaValue = (account) => (typeof account.imageQuota === "number" && Number.isFinite(account.imageQuota)
       ? account.imageQuota
       : null);
@@ -778,8 +863,9 @@
       }
     }
 
+    const problematicCount = accounts.filter(isProblematicAccount).length;
     const visibleAccounts = filterAndSortStatsAccounts(accounts);
-    syncStatsControls(accounts.length, visibleAccounts.length);
+    syncStatsControls(accounts.length, visibleAccounts.length, problematicCount);
 
     const tbody = $("statsRows");
     if (!accounts.length) {
@@ -809,6 +895,12 @@
       if (account.priority) {
         nameTd.append(" ", el("span", "pill priority", "优先"));
       }
+      const expBadge = formatExpiryBadge(account);
+      if (expBadge) {
+        const expEl = el("span", "pill " + expBadge.cls, expBadge.text);
+        if (expBadge.title) expEl.title = expBadge.title;
+        nameTd.append(" ", expEl);
+      }
       tr.append(nameTd);
 
       const planTd = el("td");
@@ -824,7 +916,14 @@
       if (q.title) quotaTd.title = q.title;
       tr.append(quotaTd);
 
-      const callsTd = el("td", "", (account.successCalls || 0) + " / " + (account.failCalls || 0));
+      const sCalls = account.successCalls || 0;
+      const fCalls = account.failCalls || 0;
+      const totalCalls = sCalls + fCalls;
+      const rateSuffix = typeof account.successRate === "number" ? ` (${account.successRate}%)` : "";
+      const rateClass = totalCalls >= 5 && typeof account.successRate === "number"
+        ? (account.successRate < 60 ? "fail-rate-high" : account.successRate < 75 ? "fail-rate-mid" : "")
+        : "";
+      const callsTd = el("td", rateClass, `${sCalls} / ${fCalls}${rateSuffix}`);
       tr.append(callsTd);
 
       const checkedText = account.quotaCheckedAt
@@ -896,6 +995,12 @@
       if (account.planType) {
         head.append(el("span", "pill plan", account.planType.toUpperCase()));
       }
+      const expBadge = formatExpiryBadge(account);
+      if (expBadge) {
+        const expEl = el("span", "pill " + expBadge.cls, expBadge.text);
+        if (expBadge.title) expEl.title = expBadge.title;
+        head.append(expEl);
+      }
       left.append(head);
       if (account.channels) {
         const labels = { codex: "Codex 对话", webText: "网页文本", webImage: "网页生图" };
@@ -917,7 +1022,7 @@
 
       const q = quotaBadgeInfo(account);
       const usagePart = (account.successCalls || account.failCalls)
-        ? `成功 ${account.successCalls || 0} / 失败 ${account.failCalls || 0}`
+        ? `成功 ${account.successCalls || 0} / 失败 ${account.failCalls || 0}${typeof account.successRate === "number" ? `（成功率 ${account.successRate}%）` : ""}`
         : "";
       const resetPart = account.quotaResetAt ? formatTime(account.quotaResetAt, "预计恢复 ") : "";
       const checkedPart = account.quotaCheckedAt ? formatTime(account.quotaCheckedAt, "额度检测于 ") : "";
@@ -1396,7 +1501,10 @@
     const scheduler = sweep?.scheduler;
     if (scheduler) {
       const lag = Math.max(scheduler.oldestSweepWaitMs, scheduler.maxSweepWaitMs);
-      parts.push(`进程 ${scheduler.liveCount}/${scheduler.maxWorkers}，排队 ${scheduler.waitingCount}`);
+      const capSeg = scheduler.totalCapacity
+        ? `进程 ${scheduler.liveCount}/${scheduler.maxWorkers} · 槽位 ${scheduler.inFlightCount ?? 0}/${scheduler.totalCapacity} · 排队 ${scheduler.waitingCount}`
+        : `进程 ${scheduler.liveCount}/${scheduler.maxWorkers}，排队 ${scheduler.waitingCount}`;
+      parts.push(capSeg);
       parts.push(`巡检最长等待 ${Math.ceil(lag / 1000)} 秒，上次观测 ${new Date(scheduler.observedAtMs).toLocaleTimeString()}`);
     }
     parts.push(`跳过 ${settings.sweep.staleAfterMinutes} 分钟内已检测过的账号`);
@@ -1427,11 +1535,26 @@
     if ($("proxyStickyBySlot")) $("proxyStickyBySlot").checked = proxyCfg.stickyBySlot !== false;
     if ($("proxyHint")) {
       const poolLen = Array.isArray(proxyCfg.proxyPool) ? proxyCfg.proxyPool.length : 0;
+      const encTag = (proxyCfg.encrypted || proxyCfg.hasAuthProxy) ? "（含认证/SOCKS5，已 AES-256-GCM 加密存储）" : "";
       $("proxyHint").textContent = poolLen > 0
-        ? `当前生效：代理池共 ${poolLen} 个出口（${proxyCfg.stickyBySlot !== false ? "按账号固定绑定出口 IP" : "轮询分流"}）。`
+        ? `当前生效：代理池共 ${poolLen} 个出口（${proxyCfg.stickyBySlot !== false ? "按账号固定绑定出口 IP" : "轮询分流"}）${encTag}。`
         : proxyCfg.defaultProxy
-          ? `当前生效：全局默认代理 ${proxyCfg.defaultProxy}。`
+          ? `当前生效：全局默认代理 ${proxyCfg.defaultProxy}${encTag}。`
           : "当前未配置持久化代理，生图与巡检默认直连。";
+    }
+    const alertsCfg = settings.alerts || { enabled: false, webhookUrl: "", minActiveAccounts: 20, minTotalQuota: 200, alertOnDeactivated: true, cooldownMinutes: 60 };
+    if ($("alertsEnabled")) $("alertsEnabled").checked = alertsCfg.enabled === true;
+    if ($("alertsOnDeactivated")) $("alertsOnDeactivated").checked = alertsCfg.alertOnDeactivated !== false;
+    if ($("alertsWebhookUrl")) $("alertsWebhookUrl").value = alertsCfg.webhookUrl || "";
+    if ($("alertsMinActive")) $("alertsMinActive").value = String(alertsCfg.minActiveAccounts ?? 20);
+    if ($("alertsMinQuota")) $("alertsMinQuota").value = String(alertsCfg.minTotalQuota ?? 200);
+    if ($("alertsCooldownMinutes")) $("alertsCooldownMinutes").value = String(alertsCfg.cooldownMinutes ?? 60);
+    if ($("alertsHint")) {
+      $("alertsHint").textContent = alertsCfg.enabled && alertsCfg.webhookUrl
+        ? `告警已开启：可用 < ${alertsCfg.minActiveAccounts} 或 额度 < ${alertsCfg.minTotalQuota}${alertsCfg.alertOnDeactivated !== false ? " 或发现封禁号" : ""} 时触发（冷却 ${alertsCfg.cooldownMinutes} 分钟）。`
+        : alertsCfg.webhookUrl
+          ? "已填写 Webhook，但尚未勾选「启用低水位与异常自动告警」。"
+          : "未配置告警 Webhook，巡检不会主动外发通知。";
     }
     $("sweepHint").textContent = sweepHintText(settings, data.sweep);
     const strategy = (data.strategies || []).find((s) => s.id === settings.rotation.strategy);
@@ -1474,12 +1597,20 @@
         proxyPool: proxyPoolLines,
         stickyBySlot: $("proxyStickyBySlot") ? $("proxyStickyBySlot").checked : true,
       },
+      alerts: {
+        enabled: $("alertsEnabled") ? $("alertsEnabled").checked : false,
+        webhookUrl: ($("alertsWebhookUrl")?.value || "").trim(),
+        minActiveAccounts: $("alertsMinActive") ? Number($("alertsMinActive").value) : 20,
+        minTotalQuota: $("alertsMinQuota") ? Number($("alertsMinQuota").value) : 200,
+        alertOnDeactivated: $("alertsOnDeactivated") ? $("alertsOnDeactivated").checked : true,
+        cooldownMinutes: $("alertsCooldownMinutes") ? Number($("alertsCooldownMinutes").value) : 60,
+      },
     };
     try {
       setPolicyBusy(true);
       const saved = await api("settings", next);
       applyPolicyToForm(saved);
-      notice("策略、自动续签与代理设置已保存，下一次请求立即生效。");
+      notice("策略、自动续签、代理与告警设置已保存，下一次请求立即生效。");
     } catch (err) {
       notice("保存失败：" + err.message, true);
     } finally {
@@ -1490,7 +1621,25 @@
   function setPolicyBusy(next) {
     $("savePolicy").disabled = next;
     $("runSweep").disabled = next;
+    if ($("testAlertBtn")) $("testAlertBtn").disabled = next;
     $("savePolicy").textContent = next ? "保存中…" : "保存策略";
+  }
+
+  async function testWebhookAlert() {
+    const webhookUrl = ($("alertsWebhookUrl")?.value || "").trim();
+    if (!webhookUrl) {
+      notice("请先填写告警 Webhook 地址", true);
+      return;
+    }
+    try {
+      setPolicyBusy(true);
+      const res = await api("alerts/test", { webhookUrl });
+      notice(`测试告警发送成功（HTTP ${res.status || 200}），请到群机器人/通道查收`);
+    } catch (err) {
+      notice("测试告警发送失败：" + err.message, true);
+    } finally {
+      setPolicyBusy(false);
+    }
   }
 
   async function runSweepNow() {
@@ -1681,6 +1830,11 @@
     $("refreshAllPool").addEventListener("click", () => refreshAccounts({ all: true }));
     $("cleanupInvalidPool")?.addEventListener("click", cleanupInvalidAccounts);
     $("cleanupInvalidStats")?.addEventListener("click", cleanupInvalidAccounts);
+    $("exportPoolBtn")?.addEventListener("click", () => exportAccounts("all", "csv"));
+    $("exportStatsBtn")?.addEventListener("click", () => {
+      const scope = statsFilter === "available" ? "active" : statsFilter;
+      void exportAccounts(scope, "csv");
+    });
     $("maintCancelBtn")?.addEventListener("click", cancelMaintenanceJob);
     $("syncProviders")?.addEventListener("click", syncProvidersNow);
     $("refreshLimitedQuota")?.addEventListener("click", () => refreshAccounts({ limitedOnly: true, quotaOnly: true }));
@@ -1688,12 +1842,20 @@
     $("reloadStats")?.addEventListener("click", loadStats);
     $("dailyRange").addEventListener("change", loadDailyStats);
     const toggleStatsQuotaSort = () => {
-      statsQuotaSort = statsQuotaSort === "desc" ? "asc" : statsQuotaSort === "asc" ? "none" : "desc";
+      statsQuotaSort = statsQuotaSort === "desc" ? "asc"
+        : statsQuotaSort === "asc" ? "failRate"
+        : statsQuotaSort === "failRate" ? "none"
+        : "desc";
       if (lastStatsData) renderStatsView(lastStatsData);
       else syncStatsControls(0, 0);
     };
     $("statsQuotaSortBtn")?.addEventListener("click", toggleStatsQuotaSort);
     $("statsQuotaSortTh")?.addEventListener("click", toggleStatsQuotaSort);
+    $("statsProblematicBtn")?.addEventListener("click", () => {
+      statsFilter = statsFilter === "problematic" ? "available" : "problematic";
+      if (lastStatsData) renderStatsView(lastStatsData);
+      else syncStatsControls(0, 0);
+    });
     for (const card of document.querySelectorAll("#statsCards [data-stats-filter]")) {
       const applyFilter = () => {
         statsFilter = card.dataset.statsFilter || "available";
@@ -1711,6 +1873,7 @@
     syncStatsControls(0, 0);
     $("savePolicy")?.addEventListener("click", savePolicy);
     $("runSweep")?.addEventListener("click", runSweepNow);
+    $("testAlertBtn")?.addEventListener("click", testWebhookAlert);
     $("reloadLogs")?.addEventListener("click", loadLogs);
     $("logOnlyFailures")?.addEventListener("change", loadLogs);
     $("logLimit")?.addEventListener("change", loadLogs);

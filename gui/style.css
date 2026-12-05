@@ -299,3 +299,8 @@ footer { text-align: center; margin-top: 18px; color: var(--muted); font-size: 1
 .error-pill.warn { background: rgba(245, 158, 11, 0.12); color: #b45309; border-color: rgba(245, 158, 11, 0.25) }
 .proxy-pool-label { margin-top: 10px; display: flex; flex-direction: column; gap: 6px }
 .proxy-textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border, #d1d5db); resize: vertical; min-height: 68px }
+.btn.is-active-filter { border-color: var(--accent); background: var(--accent-weak); color: var(--accent); font-weight: 620 }
+.fail-rate-high { color: var(--bad); font-weight: 650 }
+.fail-rate-mid { color: var(--warn); font-weight: 600 }
+.pill.expiry-soon { background: var(--warn-bg); color: var(--warn) }
+.pill.expiry-expired { background: var(--bad-bg); color: var(--bad) }
