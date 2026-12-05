@@ -648,6 +648,9 @@
     if (account.state === "needs_renew" || account.state === "error" || account.state === "cooldown") return true;
     if (account.tokenState && account.tokenState !== "unexpired_unverified") return true;
     if (typeof account.tokenExpiresInHours === "number" && account.tokenExpiresInHours <= 24) return true;
+    if ((account.recentCalls || 0) >= 5 && typeof account.recentSuccessRate === "number") {
+      return account.recentSuccessRate < 60;
+    }
     const totalCalls = (account.successCalls || 0) + (account.failCalls || 0);
     if (totalCalls >= 5 && typeof account.successRate === "number" && account.successRate < 60) return true;
     return false;
@@ -919,11 +922,20 @@
       const sCalls = account.successCalls || 0;
       const fCalls = account.failCalls || 0;
       const totalCalls = sCalls + fCalls;
-      const rateSuffix = typeof account.successRate === "number" ? ` (${account.successRate}%)` : "";
-      const rateClass = totalCalls >= 5 && typeof account.successRate === "number"
-        ? (account.successRate < 60 ? "fail-rate-high" : account.successRate < 75 ? "fail-rate-mid" : "")
+      const effectiveRate = (account.recentCalls || 0) >= 5 && typeof account.recentSuccessRate === "number"
+        ? account.recentSuccessRate
+        : account.successRate;
+      const rateSuffix = typeof effectiveRate === "number"
+        ? ((account.recentCalls || 0) >= 5 ? ` (近${account.recentCalls}次 ${effectiveRate}%)` : ` (${effectiveRate}%)`)
+        : "";
+      const hasEnoughSamples = (account.recentCalls || 0) >= 5 || totalCalls >= 5;
+      const rateClass = hasEnoughSamples && typeof effectiveRate === "number"
+        ? (effectiveRate < 60 ? "fail-rate-high" : effectiveRate < 75 ? "fail-rate-mid" : "")
         : "";
       const callsTd = el("td", rateClass, `${sCalls} / ${fCalls}${rateSuffix}`);
+      if (typeof account.successRate === "number" && (account.recentCalls || 0) >= 5) {
+        callsTd.title = `近 ${account.recentCalls} 次成功率 ${account.recentSuccessRate}% · 累计成功率 ${account.successRate}%`;
+      }
       tr.append(callsTd);
 
       const checkedText = account.quotaCheckedAt
@@ -1830,6 +1842,39 @@
     $("refreshAllPool").addEventListener("click", () => refreshAccounts({ all: true }));
     $("cleanupInvalidPool")?.addEventListener("click", cleanupInvalidAccounts);
     $("cleanupInvalidStats")?.addEventListener("click", cleanupInvalidAccounts);
+    let confirmResetStats = false;
+    let confirmResetTimer = null;
+    $("resetStatsBtn")?.addEventListener("click", async () => {
+      const btn = $("resetStatsBtn");
+      if (!btn || poolBusy || busy) return;
+      if (!confirmResetStats) {
+        confirmResetStats = true;
+        btn.classList.add("danger");
+        btn.textContent = "确认清零统计";
+        clearTimeout(confirmResetTimer);
+        confirmResetTimer = setTimeout(() => {
+          confirmResetStats = false;
+          btn.classList.remove("danger");
+          btn.textContent = "重置调用统计";
+        }, 5000);
+        return;
+      }
+      confirmResetStats = false;
+      clearTimeout(confirmResetTimer);
+      btn.classList.remove("danger");
+      btn.textContent = "重置中…";
+      btn.disabled = true;
+      try {
+        await api("stats/reset", { all: true });
+        await loadStats();
+        notice("已清零历史成功/失败计数与滑动健康窗口，账号凭证与剩余额度保持不变");
+      } catch (err) {
+        notice("重置统计失败：" + err.message, true);
+      } finally {
+        btn.textContent = "重置调用统计";
+        btn.disabled = false;
+      }
+    });
     $("exportPoolBtn")?.addEventListener("click", () => exportAccounts("all", "csv"));
     $("exportStatsBtn")?.addEventListener("click", () => {
       const scope = statsFilter === "available" ? "active" : statsFilter;
