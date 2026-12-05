@@ -216,6 +216,16 @@ class ImageStreamHardTimeoutError(ImageWorkerError):
         )
 
 
+class ImageCancelledError(ImageWorkerError):
+    def __init__(self, message: str = "Image generation cancelled", conversation_id: str = "") -> None:
+        super().__init__(
+            message,
+            http_status=499,
+            error_code="cancelled",
+            conversation_id=conversation_id,
+        )
+
+
 class UpstreamHTTPError(RuntimeError):
     def __init__(
         self,
@@ -968,6 +978,7 @@ class OpenAIWebImageClient:
         poll_interval_secs: float = 6.0,
         settle_secs: float = 1.5,
         cleanup_conversation: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         if not access_token:
             raise ImageWorkerError("Missing access_token", http_status=401, error_code="unauthorized")
@@ -987,6 +998,7 @@ class OpenAIWebImageClient:
         self.poll_interval_secs = max(0.05, float(poll_interval_secs))
         self.settle_secs = max(0.0, float(settle_secs))
         self.cleanup_conversation = bool(cleanup_conversation)
+        self.cancel_event = cancel_event
         self.on_progress = None
         self.submission_attempted = False
         self.receipt = ""
@@ -1477,7 +1489,22 @@ class OpenAIWebImageClient:
                 event["receipt"] = receipt
             self.on_progress(event)
 
+    def _check_cancelled(self, conversation_id: str = "") -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise ImageCancelledError("Image generation cancelled", conversation_id=conversation_id)
+
+    def _wait_or_cancel(self, seconds: float, conversation_id: str = "") -> None:
+        self._check_cancelled(conversation_id)
+        if seconds <= 0:
+            return
+        if self.cancel_event is not None:
+            if self.cancel_event.wait(seconds):
+                raise ImageCancelledError("Image generation cancelled", conversation_id=conversation_id)
+        else:
+            time.sleep(seconds)
+
     def _consume_image_sse(self, response: Any, hard_cap_secs: float) -> ConversationState:
+        self._check_cancelled()
         state = ConversationState()
         deadline = time.monotonic() + hard_cap_secs
         close_fn = getattr(response, "close", None)
@@ -1485,9 +1512,21 @@ class OpenAIWebImageClient:
         if watchdog is not None:
             watchdog.daemon = True
             watchdog.start()
+        cancel_done = threading.Event()
+        if self.cancel_event is not None and callable(close_fn):
+            def _watch_cancel() -> None:
+                while not cancel_done.is_set():
+                    if self.cancel_event.wait(0.1):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                        return
+            threading.Thread(target=_watch_cancel, daemon=True).start()
         timeout_msg = f"Image generation stream exceeded hard timeout of {int(hard_cap_secs)}s"
         try:
             for payload in _iter_sse_payloads(response):
+                self._check_cancelled(state.conversation_id)
                 if payload == "[DONE]":
                     break
                 try:
@@ -1506,13 +1545,15 @@ class OpenAIWebImageClient:
                 state.text = _sanitize_output_text(next_raw)
                 if time.monotonic() >= deadline:
                     raise ImageStreamHardTimeoutError(timeout_msg, state.conversation_id)
-        except ImageStreamHardTimeoutError:
+        except (ImageStreamHardTimeoutError, ImageCancelledError):
             raise
         except Exception as exc:
+            self._check_cancelled(state.conversation_id)
             if time.monotonic() >= deadline:
                 raise ImageStreamHardTimeoutError(timeout_msg, state.conversation_id) from exc
             raise
         finally:
+            cancel_done.set()
             if watchdog is not None:
                 watchdog.cancel()
             if callable(close_fn):
@@ -1712,32 +1753,36 @@ class OpenAIWebImageClient:
             if self.settle_secs > 0:
                 settle_for = min(self.settle_secs, max(0.0, _remaining()))
                 if settle_for > 0:
-                    time.sleep(settle_for)
+                    self._wait_or_cancel(settle_for, conversation_id)
         elif self.initial_wait_secs > 0:
             jitter = random.uniform(0, min(1.5, self.initial_wait_secs * 0.2))
             sleep_for = min(self.initial_wait_secs + jitter, max(0.0, _remaining()))
             if sleep_for > 0:
-                time.sleep(sleep_for)
+                self._wait_or_cancel(sleep_for, conversation_id)
 
         last_task_error = ""
         while _remaining() > 0:
+            self._check_cancelled(conversation_id)
             attempt += 1
             last_task_error = self._get_detailed_task_error(conversation_id, wait_secs=0.0)
+            self._check_cancelled(conversation_id)
             try:
                 conversation = self._get_conversation(conversation_id)
+            except ImageCancelledError:
+                raise
             except UpstreamHTTPError as exc:
                 if exc.status_code in (429, 500, 502, 503, 504):
                     base = exc.retry_after if exc.retry_after is not None else min(2 ** min(attempt, 4), 16)
                     sleep_for = min(base + random.uniform(0, 0.3), max(0.0, _remaining()))
                     if sleep_for > 0:
-                        time.sleep(sleep_for)
+                        self._wait_or_cancel(sleep_for, conversation_id)
                         continue
                     break
                 raise
             except Exception:
                 sleep_for = min(min(2 ** min(attempt, 3), 8), max(0.0, _remaining()))
                 if sleep_for > 0:
-                    time.sleep(sleep_for)
+                    self._wait_or_cancel(sleep_for, conversation_id)
                     continue
                 break
 
@@ -1759,13 +1804,13 @@ class OpenAIWebImageClient:
                 last_hit_key = hit_key
                 wait = min(self.settle_secs, max(0.0, _remaining()))
                 if wait > 0:
-                    time.sleep(wait)
+                    self._wait_or_cancel(wait, conversation_id)
                     continue
                 return file_ids, sediment_ids
 
             wait = min(self.poll_interval_secs, max(0.0, _remaining()))
             if wait > 0:
-                time.sleep(wait)
+                self._wait_or_cancel(wait, conversation_id)
 
         if last_task_error and _is_quota_exhausted(last_task_error):
             raise ImageQuotaExhaustedError(last_task_error, conversation_id)
@@ -1837,6 +1882,7 @@ class OpenAIWebImageClient:
         images: list[bytes] = []
         seen_hashes: set[str] = set()
         for url in urls:
+            self._check_cancelled()
             safe_url = _validate_https_url(url, "download_url")
             host = (urlparse(safe_url).hostname or "").lower()
             is_chatgpt_host = host == "chatgpt.com" or host.endswith(".chatgpt.com")
@@ -2106,7 +2152,7 @@ def _decode_stdin_images(entries: Any, *, field_name: str = "images") -> list[tu
     return decoded
 
 
-def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None) -> Dict[str, Any]:
+def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None, cancel_event: Any = None) -> Dict[str, Any]:
     client = None
 
     def submission() -> str:
@@ -2131,6 +2177,7 @@ def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None) -
                 access_token,
                 proxy=str(data.get("proxy") or "").strip(),
                 session=session,
+                cancel_event=cancel_event,
             ) as client:
                 return client.check_image_quota(timezone_offset_min=tz_offset)
 
@@ -2193,6 +2240,7 @@ def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None) -
             poll_interval_secs=poll_interval,
             settle_secs=settle_secs,
             cleanup_conversation=cleanup,
+            cancel_event=cancel_event,
         ) as client:
             client.on_progress = on_progress if data.get("progress_events") else None
             return client.generate_image(
@@ -2298,6 +2346,8 @@ def main() -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         _STDOUT_LOCK = threading.Lock()
+        cancel_lock = threading.Lock()
+        active_cancels: Dict[str, threading.Event] = {}
         max_threads = 12
         for arg in sys.argv[1:]:
             if arg.startswith("--threads="):
@@ -2306,25 +2356,32 @@ def main() -> None:
                 except Exception:
                     pass
 
-        def _run_job(req_id: str, data: Dict[str, Any]) -> None:
+        def _run_job(req_id: str, data: Dict[str, Any], cancel_ev: threading.Event) -> None:
             def _progress(evt: Dict[str, Any]) -> None:
+                if cancel_ev.is_set():
+                    return
                 if isinstance(evt, dict):
                     _write_json_line({"_req_id": req_id, **evt})
 
             try:
-                result = handle_payload(data, on_progress=_progress)
-                _write_json_line({"_req_id": req_id, "type": "result", "result": result})
+                result = handle_payload(data, on_progress=_progress, cancel_event=cancel_ev)
+                if not cancel_ev.is_set():
+                    _write_json_line({"_req_id": req_id, "type": "result", "result": result})
             except Exception as exc:
-                _write_json_line({
-                    "_req_id": req_id,
-                    "type": "result",
-                    "result": {
-                        "ok": False,
-                        "http_status": 500,
-                        "error_code": "image_worker_error",
-                        "error": _sanitize_error_text(str(exc)),
-                    },
-                })
+                if not cancel_ev.is_set():
+                    _write_json_line({
+                        "_req_id": req_id,
+                        "type": "result",
+                        "result": {
+                            "ok": False,
+                            "http_status": 500,
+                            "error_code": "image_worker_error",
+                            "error": _sanitize_error_text(str(exc)),
+                        },
+                    })
+            finally:
+                with cancel_lock:
+                    active_cancels.pop(req_id, None)
 
         with ThreadPoolExecutor(max_workers=max_threads) as pool:
             while True:
@@ -2338,12 +2395,22 @@ def main() -> None:
                     data = json.loads(line)
                     if not isinstance(data, dict):
                         continue
+                    cancel_id = str(data.get("_cancel_id") or "")
+                    if cancel_id:
+                        with cancel_lock:
+                            ev = active_cancels.get(cancel_id)
+                        if ev is not None:
+                            ev.set()
+                        continue
                     req_id = str(data.pop("_req_id", "") or "")
                     if not req_id:
                         result = handle_payload(data, on_progress=_write_json_line)
                         _write_json_line(result)
                     else:
-                        pool.submit(_run_job, req_id, data)
+                        cancel_ev = threading.Event()
+                        with cancel_lock:
+                            active_cancels[req_id] = cancel_ev
+                        pool.submit(_run_job, req_id, data, cancel_ev)
                 except Exception as exc:
                     _write_json_line({
                         "ok": False,

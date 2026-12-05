@@ -566,6 +566,25 @@ class ImageWorkerUnitTests(unittest.TestCase):
         self.assertEqual(res_429["http_status"], 429)
         self.assertEqual(res_429["retry_after"], 95)
 
+    def test_cancel_event_wakes_poll_wait_immediately(self):
+        import threading, time as _time
+        ev = threading.Event()
+        client = image_worker.OpenAIWebImageClient(
+            "tok-cancel",
+            session=FakeSession(lambda m, u, k: FakeResponse(status_code=200, json_data={})),
+            cancel_event=ev,
+        )
+        t = threading.Timer(0.05, ev.set)
+        t.start()
+        t0 = _time.monotonic()
+        try:
+            with self.assertRaises(image_worker.ImageCancelledError):
+                client._wait_or_cancel(5.0, "conv-cancel")
+        finally:
+            t.cancel()
+            client.close()
+        self.assertLess(_time.monotonic() - t0, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

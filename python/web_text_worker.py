@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -478,7 +479,10 @@ class OpenAIWebTextClient(OpenAIWebImageClient):
         timezone_name: str = "Asia/Shanghai",
         stream_timeout: float = 180.0,
         on_delta: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Any = None,
     ) -> Dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ImageWorkerError("Web text request cancelled", http_status=499, error_code="cancelled")
         upstream_model = normalize_web_text_model(model)
         effort = normalize_thinking_effort(thinking_effort)
         web_messages, assistant_history, last_user_text, input_ids = normalize_web_messages(messages)
@@ -558,15 +562,30 @@ class OpenAIWebTextClient(OpenAIWebImageClient):
             break
 
         assert resp is not None
+        cancel_done = threading.Event()
+        close_fn = getattr(resp, "close", None)
+        if cancel_event is not None and callable(close_fn):
+            def _watch_cancel() -> None:
+                while not cancel_done.is_set():
+                    if cancel_event.wait(0.1):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                        return
+            threading.Thread(target=_watch_cancel, daemon=True).start()
         try:
             self._ensure_ok(resp, path)
             for payload in _iter_sse_payloads(resp):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ImageWorkerError("Web text request cancelled", http_status=499, error_code="cancelled")
                 if payload == "[DONE]":
                     break
                 delta = tracker.feed_payload(payload)
                 if delta and on_delta is not None:
                     on_delta(delta, tracker.model_slug)
         finally:
+            cancel_done.set()
             try:
                 resp.close()
             except Exception:
@@ -592,9 +611,18 @@ class OpenAIWebTextClient(OpenAIWebImageClient):
         }
 
 
+_TEXT_STDOUT_LOCK = None
+
+
 def _emit_ndjson(event: Dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(event, ensure_ascii=True) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(event, ensure_ascii=True) + "\n"
+    if _TEXT_STDOUT_LOCK is not None:
+        with _TEXT_STDOUT_LOCK:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    else:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _error_response_dict(exc: Exception) -> Dict[str, Any]:
@@ -650,6 +678,7 @@ def handle_text_payload(
     *,
     session: Any = None,
     on_delta: Optional[Callable[[str, str], None]] = None,
+    cancel_event: Any = None,
 ) -> Dict[str, Any]:
     try:
         if not isinstance(data, dict):
@@ -683,6 +712,7 @@ def handle_text_payload(
                 timezone_name=tz_name,
                 stream_timeout=timeout_val,
                 on_delta=on_delta,
+                cancel_event=cancel_event,
             )
             return result
     except Exception as exc:
@@ -690,6 +720,82 @@ def handle_text_payload(
 
 
 def main() -> None:
+    global _TEXT_STDOUT_LOCK
+    if "--serve-stdio" in sys.argv[1:] and "--multiplex" in sys.argv[1:]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _TEXT_STDOUT_LOCK = threading.Lock()
+        cancel_lock = threading.Lock()
+        active_cancels: Dict[str, threading.Event] = {}
+        max_threads = 10
+        for arg in sys.argv[1:]:
+            if arg.startswith("--threads="):
+                try:
+                    max_threads = max(1, min(32, int(arg.split("=", 1)[1])))
+                except Exception:
+                    pass
+
+        def _run_text_job(req_id: str, data: Dict[str, Any], cancel_ev: threading.Event) -> None:
+            def _emit_delta(delta: str, model_slug: str) -> None:
+                if cancel_ev.is_set() or not delta:
+                    return
+                ev: Dict[str, Any] = {"_req_id": req_id, "type": "delta", "delta": delta}
+                if model_slug:
+                    ev["model"] = model_slug
+                _emit_ndjson(ev)
+
+            try:
+                result = handle_text_payload(data, on_delta=_emit_delta, cancel_event=cancel_ev)
+                if cancel_ev.is_set():
+                    return
+                if result.get("ok"):
+                    _emit_ndjson({
+                        "_req_id": req_id,
+                        "ok": True,
+                        "type": "done",
+                        "text": result.get("text", ""),
+                        "conversation_id": result.get("conversation_id", ""),
+                        "model": result.get("model", ""),
+                    })
+                else:
+                    _emit_ndjson({"_req_id": req_id, **result})
+            except Exception as exc:
+                if not cancel_ev.is_set():
+                    _emit_ndjson({"_req_id": req_id, **_error_response_dict(exc)})
+            finally:
+                with cancel_lock:
+                    active_cancels.pop(req_id, None)
+
+        with ThreadPoolExecutor(max_workers=max_threads) as pool:
+            while True:
+                try:
+                    raw_line = sys.stdin.buffer.readline(MAX_STDIN_BYTES)
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if not isinstance(data, dict):
+                        continue
+                    cancel_id = str(data.get("_cancel_id") or "")
+                    if cancel_id:
+                        with cancel_lock:
+                            ev = active_cancels.get(cancel_id)
+                        if ev is not None:
+                            ev.set()
+                        continue
+                    req_id = str(data.pop("_req_id", "") or "")
+                    if not req_id:
+                        continue
+                    cancel_ev = threading.Event()
+                    with cancel_lock:
+                        active_cancels[req_id] = cancel_ev
+                    pool.submit(_run_text_job, req_id, data, cancel_ev)
+                except Exception:
+                    continue
+        return
+
     stream_events = "--stream" in sys.argv[1:]
     try:
         raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
