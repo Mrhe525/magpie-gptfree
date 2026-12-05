@@ -2277,12 +2277,82 @@ def handle_payload(data: Any, *, session: Any = None, on_progress: Any = None) -
         }
 
 
+_STDOUT_LOCK = None
+
+
 def _write_json_line(payload: Dict[str, Any]) -> None:
-    sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
-    sys.stdout.buffer.flush()
+    line = (json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8")
+    if _STDOUT_LOCK is not None:
+        with _STDOUT_LOCK:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    else:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
 
 
 def main() -> None:
+    global _STDOUT_LOCK
+    if "--serve-stdio" in sys.argv[1:] and "--multiplex" in sys.argv[1:]:
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        _STDOUT_LOCK = threading.Lock()
+        max_threads = 12
+        for arg in sys.argv[1:]:
+            if arg.startswith("--threads="):
+                try:
+                    max_threads = max(1, min(32, int(arg.split("=", 1)[1])))
+                except Exception:
+                    pass
+
+        def _run_job(req_id: str, data: Dict[str, Any]) -> None:
+            def _progress(evt: Dict[str, Any]) -> None:
+                if isinstance(evt, dict):
+                    _write_json_line({"_req_id": req_id, **evt})
+
+            try:
+                result = handle_payload(data, on_progress=_progress)
+                _write_json_line({"_req_id": req_id, "type": "result", "result": result})
+            except Exception as exc:
+                _write_json_line({
+                    "_req_id": req_id,
+                    "type": "result",
+                    "result": {
+                        "ok": False,
+                        "http_status": 500,
+                        "error_code": "image_worker_error",
+                        "error": _sanitize_error_text(str(exc)),
+                    },
+                })
+
+        with ThreadPoolExecutor(max_workers=max_threads) as pool:
+            while True:
+                try:
+                    raw_line = sys.stdin.buffer.readline(MAX_STDIN_BYTES)
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if not isinstance(data, dict):
+                        continue
+                    req_id = str(data.pop("_req_id", "") or "")
+                    if not req_id:
+                        result = handle_payload(data, on_progress=_write_json_line)
+                        _write_json_line(result)
+                    else:
+                        pool.submit(_run_job, req_id, data)
+                except Exception as exc:
+                    _write_json_line({
+                        "ok": False,
+                        "http_status": 500,
+                        "error_code": "image_worker_error",
+                        "error": _sanitize_error_text(str(exc)),
+                    })
+        return
+
     if "--serve-stdio" in sys.argv[1:]:
         while True:
             try:
