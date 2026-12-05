@@ -34,7 +34,9 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
-  let lastStatsData = null, statsFilter = "available", statsQuotaSort = "desc";
+  let lastStatsData = null, lastPoolData = null, lastLogEvents = [], statsFilter = "available", statsQuotaSort = "desc";
+  let poolSearch = "", statsSearch = "", logSearch = "", policyDirty = false;
+  const selectedPoolIds = new Set();
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -740,9 +742,24 @@
       $("statsTableSub").textContent = `${countText}点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度`;
     }
   }
+  function matchesAccountQuery(account, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return true;
+    const hay = [
+      account.email,
+      account.slotLabel,
+      account.slotTag,
+      account.planType,
+      account.state,
+      account.quotaError,
+      account.lastCallError,
+    ].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  }
   function filterAndSortStatsAccounts(accounts) {
     const list = Array.isArray(accounts) ? accounts : [];
     const filtered = list.filter((account) => {
+      if (!matchesAccountQuery(account, statsSearch)) return false;
       if (statsFilter === "all") return true;
       if (statsFilter === "problematic") return isProblematicAccount(account);
       const status = accountQuotaStatus(account);
@@ -965,7 +982,22 @@
     tbody.replaceChildren(...rows);
   }
   let startWebOAuth;
+  function syncBatchBar(visibleIds) {
+    const validIds = new Set((lastPoolData?.accounts || []).map((a) => a.id));
+    for (const id of [...selectedPoolIds]) {
+      if (!validIds.has(id)) selectedPoolIds.delete(id);
+    }
+    const count = selectedPoolIds.size;
+    if ($("poolSelectedCount")) $("poolSelectedCount").textContent = `已选 ${count} 个`;
+    const allChecked = visibleIds.length > 0 && visibleIds.every((id) => selectedPoolIds.has(id));
+    if ($("poolSelectAll")) $("poolSelectAll").checked = allChecked;
+    const disableBatch = poolBusy || count === 0;
+    for (const bid of ["batchRefreshBtn", "batchPriorityOnBtn", "batchPriorityOffBtn", "batchRemoveBtn"]) {
+      if ($(bid)) $(bid).disabled = disableBatch;
+    }
+  }
   function renderPoolView(data) {
+    lastPoolData = data || { total: 0, accounts: [] };
     $("poolCount").textContent = data.total;
     const summary = data.summary || { total: data.total, valid: 0, needsRenew: 0 };
     const qs = data.quotaStats || {};
@@ -985,14 +1017,34 @@
     const list = $("poolList");
     list.replaceChildren();
     if (!data.accounts.length) {
+      syncBatchBar([]);
       list.append(el("div", "empty", "独立号池暂无账号。请在「批量导入」进行网页登录授权或批量导入 TXT 账号。"));
       setPoolBusyState(poolBusy);
       return;
     }
-    for (const account of data.accounts) {
+    const visibleAccounts = data.accounts.filter((a) => matchesAccountQuery(a, poolSearch));
+    const visibleIds = visibleAccounts.map((a) => a.id);
+    syncBatchBar(visibleIds);
+    if (!visibleAccounts.length) {
+      list.append(el("div", "empty", `没有匹配「${poolSearch}」的账号，请清空搜索词查看全部。`));
+      setPoolBusyState(poolBusy);
+      return;
+    }
+    for (const account of visibleAccounts) {
       const item = el("div", "account-row" + (account.priority ? " is-priority" : ""));
       const left = el("div", "account-main");
       const head = el("div", "account-head");
+      const selBox = document.createElement("input");
+      selBox.type = "checkbox";
+      selBox.className = "account-select";
+      selBox.checked = selectedPoolIds.has(account.id);
+      selBox.setAttribute("aria-label", "选中该账号");
+      selBox.addEventListener("change", () => {
+        if (selBox.checked) selectedPoolIds.add(account.id);
+        else selectedPoolIds.delete(account.id);
+        syncBatchBar(visibleIds);
+      });
+      head.append(selBox);
       head.append(el("strong", "", account.slotLabel || account.email));
       if (account.priority) {
         head.append(el("span", "pill priority", "优先"));
@@ -1499,6 +1551,7 @@
           node.setAttribute("aria-checked", on ? "true" : "false");
         });
         if (policyState) policyState.settings.rotation.strategy = strategy.id;
+        setPolicyDirty(true);
       });
       return card;
     }));
@@ -1528,8 +1581,17 @@
     return parts.join(" · ");
   }
 
+  function setPolicyDirty(dirty) {
+    policyDirty = Boolean(dirty);
+    const btn = $("savePolicy");
+    if (!btn) return;
+    btn.classList.toggle("is-dirty", policyDirty);
+    if (!btn.disabled) btn.textContent = policyDirty ? "保存策略 *" : "保存策略";
+  }
+
   function applyPolicyToForm(data) {
     policyState = data;
+    setPolicyDirty(false);
     const settings = data.settings;
     renderStrategyCards(data.strategies || [], settings.rotation.strategy);
     $("skipRateLimited").checked = settings.rotation.skipRateLimited;
@@ -1634,7 +1696,45 @@
     $("savePolicy").disabled = next;
     $("runSweep").disabled = next;
     if ($("testAlertBtn")) $("testAlertBtn").disabled = next;
-    $("savePolicy").textContent = next ? "保存中…" : "保存策略";
+    if ($("testProxyBtn")) $("testProxyBtn").disabled = next;
+    $("savePolicy").textContent = next ? "保存中…" : (policyDirty ? "保存策略 *" : "保存策略");
+  }
+
+  async function testProxyConnectivity() {
+    const defaultProxy = ($("proxyDefault")?.value || "").trim();
+    const proxyPool = ($("proxyPool")?.value || "")
+      .split(/[\r\n]+/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!defaultProxy && !proxyPool.length) {
+      notice("请先填写至少一个默认代理或代理池地址", true);
+      return;
+    }
+    const host = $("proxyTestResults");
+    try {
+      setPolicyBusy(true);
+      if (host) {
+        host.classList.remove("hidden");
+        host.replaceChildren(el("span", "muted tiny", "正在并发检测代理到 chatgpt.com 的连通性与延迟…"));
+      }
+      const res = await api("proxy/test", { defaultProxy, proxyPool });
+      const items = Array.isArray(res.results) ? res.results : [];
+      if (host) {
+        host.replaceChildren(...items.map((item) => {
+          const label = item.ok
+            ? `✓ ${item.proxy} · HTTP ${item.status} · ${item.latencyMs}ms`
+            : `✕ ${item.proxy} · ${item.error || "不可达"} (${item.latencyMs}ms)`;
+          return el("span", "proxy-test-pill " + (item.ok ? "ok" : "fail"), label);
+        }));
+      }
+      const okCount = items.filter((x) => x.ok).length;
+      notice(`代理测速完成：${okCount} / ${items.length} 个出口可达`);
+    } catch (err) {
+      if (host) host.classList.add("hidden");
+      notice("代理检测失败：" + err.message, true);
+    } finally {
+      setPolicyBusy(false);
+    }
   }
 
   async function testWebhookAlert() {
@@ -1720,22 +1820,30 @@
   }
 
   function renderLogs(events) {
+    lastLogEvents = Array.isArray(events) ? events : [];
     const host = $("logView");
     const onlyFailures = $("logOnlyFailures").checked;
-    const rows = (events || []).filter((event) =>
-      !onlyFailures || event.ok === false || event.rateLimited === true || event.event === "quota_sweep");
+    const query = logSearch.trim().toLowerCase();
+    const rows = lastLogEvents.filter((event) => {
+      if (onlyFailures && !(event.ok === false || event.rateLimited === true || event.event === "quota_sweep")) return false;
+      if (!query) return true;
+      const hay = [event.event, event.slot, event.code, event.status, event.reason].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(query);
+    });
     if (!rows.length) {
       host.replaceChildren(el("div", "log-empty",
-        onlyFailures ? "没有失败记录 —— 账号一直都能正常出图。" : "还没有日志；发生一次生图或巡检后就会出现。"));
+        query ? `没有匹配「${query}」的日志记录。` :
+        onlyFailures ? "没有失败记录 —— 账号一直都能正常出图。" : "还没有日志；发生一次生图、对话或巡检后就会出现。"));
       return;
     }
     host.replaceChildren(...rows.slice().reverse().map((event) => {
       const info = describeEvent(event);
       const row = el("div", "log-row");
       const slot = event.slot ? ` ${event.slot}` : "";
+      const kindLabel = event.event === "image_call" ? "生图" : event.event === "text_call" ? "对话" : "巡检";
       row.append(
         el("span", "log-time", formatEventTime(event.t)),
-        el("span", "log-slot", (event.event === "image_call" ? "生图" : "巡检") + slot),
+        el("span", "log-slot", kindLabel + slot),
         el("span", "log-" + info.level, info.text),
       );
       return row;
@@ -1919,8 +2027,138 @@
     $("savePolicy")?.addEventListener("click", savePolicy);
     $("runSweep")?.addEventListener("click", runSweepNow);
     $("testAlertBtn")?.addEventListener("click", testWebhookAlert);
+    $("testProxyBtn")?.addEventListener("click", testProxyConnectivity);
+    for (const id of [
+      "skipRateLimited", "respectPreferredSlot", "sweepEnabled", "sweepPauseDuringImport",
+      "sweepAutoRenew", "sweepInterval", "sweepStale", "sweepRenewBeforeHours", "sweepMaxRenewPerSweep",
+      "proxyStickyBySlot", "proxyDefault", "proxyPool",
+      "alertsEnabled", "alertsOnDeactivated", "alertsWebhookUrl", "alertsMinActive", "alertsMinQuota", "alertsCooldownMinutes",
+    ]) {
+      const node = $(id);
+      if (!node) continue;
+      node.addEventListener("input", () => setPolicyDirty(true));
+      node.addEventListener("change", () => setPolicyDirty(true));
+    }
+    $("poolSearchInput")?.addEventListener("input", () => {
+      poolSearch = $("poolSearchInput").value || "";
+      if (lastPoolData) renderPoolView(lastPoolData);
+    });
+    $("statsSearchInput")?.addEventListener("input", () => {
+      statsSearch = $("statsSearchInput").value || "";
+      if (lastStatsData) renderStatsView(lastStatsData);
+    });
+    $("logSearchInput")?.addEventListener("input", () => {
+      logSearch = $("logSearchInput").value || "";
+      renderLogs(lastLogEvents);
+    });
+    $("poolSelectAll")?.addEventListener("change", () => {
+      const visible = (lastPoolData?.accounts || []).filter((a) => matchesAccountQuery(a, poolSearch));
+      if ($("poolSelectAll").checked) visible.forEach((a) => selectedPoolIds.add(a.id));
+      else visible.forEach((a) => selectedPoolIds.delete(a.id));
+      if (lastPoolData) renderPoolView(lastPoolData);
+    });
+    async function runPoolBatch(action) {
+      const ids = [...selectedPoolIds];
+      if (!ids.length || poolBusy || busy) return;
+      setPoolBusyState(true);
+      try {
+        const proxy = ($("poolProxyInput")?.value || "").trim();
+        const res = await api("accounts/batch", { action, ids, proxy });
+        if (action === "refresh") {
+          await pollMaintenanceStatus();
+          return;
+        }
+        if (action === "remove") selectedPoolIds.clear();
+        await loadPool();
+        const verb = action === "remove" ? "移除" : action === "priority_on" ? "设为优先" : "取消优先";
+        notice(`批量操作完成：已${verb} ${res.affected || ids.length} 个账号`);
+      } catch (err) {
+        notice("批量操作失败：" + err.message, true);
+      } finally {
+        setPoolBusyState(false);
+      }
+    }
+    $("batchRefreshBtn")?.addEventListener("click", () => runPoolBatch("refresh"));
+    $("batchPriorityOnBtn")?.addEventListener("click", () => runPoolBatch("priority_on"));
+    $("batchPriorityOffBtn")?.addEventListener("click", () => runPoolBatch("priority_off"));
+    let confirmBatchRemove = false;
+    let confirmBatchRemoveTimer = null;
+    $("batchRemoveBtn")?.addEventListener("click", async () => {
+      const btn = $("batchRemoveBtn");
+      if (!btn || !selectedPoolIds.size) return;
+      if (!confirmBatchRemove) {
+        confirmBatchRemove = true;
+        btn.classList.add("danger");
+        btn.textContent = `确认移除 (${selectedPoolIds.size})`;
+        clearTimeout(confirmBatchRemoveTimer);
+        confirmBatchRemoveTimer = setTimeout(() => {
+          confirmBatchRemove = false;
+          btn.classList.remove("danger");
+          btn.textContent = "批量移除";
+        }, 5000);
+        return;
+      }
+      confirmBatchRemove = false;
+      clearTimeout(confirmBatchRemoveTimer);
+      btn.classList.remove("danger");
+      btn.textContent = "批量移除";
+      await runPoolBatch("remove");
+    });
+    $("exportBackupBtn")?.addEventListener("click", async () => {
+      const pass = $("backupPassphrase")?.value || "";
+      if (pass.length < 8) {
+        notice("请输入至少 8 位自定义备份口令", true);
+        return;
+      }
+      try {
+        const res = await api("backup/export", { passphrase: pass });
+        $("backupPassphrase").value = "";
+        const blob = new Blob([res.backup], { type: "application/json;charset=utf-8" });
+        const link = el("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = res.filename || "gpt-pool-backup.enc.json";
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+        if ($("backupHint")) $("backupHint").textContent = `已导出加密备份 ${res.filename}（含 ${res.accountCount} 个账号），请妥善保管口令。`;
+        notice(`已导出加密备份 ${res.filename}（含 ${res.accountCount} 个账号）`);
+      } catch (err) {
+        notice("导出加密备份失败：" + err.message, true);
+      }
+    });
+    $("restoreBackupBtn")?.addEventListener("click", () => {
+      const pass = $("backupPassphrase")?.value || "";
+      if (pass.length < 8) {
+        notice("请先输入加密备份时设置的口令（至少 8 位），再选择备份文件", true);
+        return;
+      }
+      $("restoreBackupFile")?.click();
+    });
+    $("restoreBackupFile")?.addEventListener("change", async (ev) => {
+      const file = ev.target.files?.[0];
+      ev.target.value = "";
+      if (!file) return;
+      const pass = $("backupPassphrase")?.value || "";
+      if (pass.length < 8) {
+        notice("请先输入加密备份口令", true);
+        return;
+      }
+      try {
+        const backup = await file.text();
+        const res = await api("backup/restore", { passphrase: pass, backup, merge: true });
+        $("backupPassphrase").value = "";
+        await loadPool();
+        if (activeTab === "policy") await loadPolicy();
+        const msg = `恢复成功：合并 ${res.restoredAccounts} 个账号${res.restoredProxy ? " · 已恢复加密代理库" : ""}${res.restoredSettings ? " · 已恢复策略设置" : ""}`;
+        if ($("backupHint")) $("backupHint").textContent = msg;
+        notice(msg);
+      } catch (err) {
+        notice("恢复加密备份失败：" + err.message, true);
+      }
+    });
     $("reloadLogs")?.addEventListener("click", loadLogs);
-    $("logOnlyFailures")?.addEventListener("change", loadLogs);
+    $("logOnlyFailures")?.addEventListener("change", () => renderLogs(lastLogEvents));
     $("logLimit")?.addEventListener("change", loadLogs);
 
     // --- web OAuth sign-in -------------------------------------------------

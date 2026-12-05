@@ -172,9 +172,31 @@
         <p class="muted tiny">每个入池账号都会分别同步到 Magpie Providers 成为独立可勾选账号；打开某一行右侧的「优先使用」开关，即可将该账号加入优先号池（生图与对话均优先调度，限流后自动切到其余账号）。</p>
         <div class="pool-toolbar">
           <div id="poolSummary" class="pool-summary">加载中…</div>
+          <input id="poolSearchInput" type="search" class="toolbar-search" spellcheck="false" autocomplete="off" aria-label="搜索账号" placeholder="搜索邮箱前缀 / 槽位标签 / 状态…">
           <input id="poolProxyInput" type="url" class="pool-proxy" spellcheck="false" autocomplete="off" aria-label="刷新用代理地址" placeholder="刷新代理（可选）如 http://127.0.0.1:7890">
         </div>
+        <div id="poolBatchBar" class="batch-bar">
+          <label class="inline-check"><input type="checkbox" id="poolSelectAll"> <span>全选当前</span></label>
+          <span id="poolSelectedCount" class="muted tiny">已选 0 个</span>
+          <div class="batch-actions">
+            <button id="batchRefreshBtn" type="button" class="btn secondary small" disabled>批量检测</button>
+            <button id="batchPriorityOnBtn" type="button" class="btn secondary small" disabled>批量优先</button>
+            <button id="batchPriorityOffBtn" type="button" class="btn secondary small" disabled>取消优先</button>
+            <button id="batchRemoveBtn" type="button" class="btn secondary small" disabled>批量移除</button>
+          </div>
+        </div>
         <div id="poolList" class="pool-list"></div>
+        <details class="backup-box">
+          <summary>加密备份与换机迁移（scrypt + AES-256-GCM）</summary>
+          <p class="muted tiny">使用您自定义的强口令将账号池、加密代理库与策略设置打包为本地密文文件（不落盘、不记录口令），换机或重装后可一键恢复合并。</p>
+          <div class="backup-row">
+            <input id="backupPassphrase" type="password" spellcheck="false" autocomplete="new-password" placeholder="输入至少 8 位自定义备份口令">
+            <button id="exportBackupBtn" type="button" class="btn secondary small">导出加密备份</button>
+            <button id="restoreBackupBtn" type="button" class="btn secondary small">选择备份并恢复</button>
+            <input id="restoreBackupFile" type="file" accept=".json,application/json" class="hidden" aria-label="选择加密备份 JSON 文件">
+          </div>
+          <p id="backupHint" class="muted tiny"></p>
+        </details>
       </section>
 
       <section id="tasksPanel" class="panel hidden" role="tabpanel">
@@ -282,6 +304,7 @@
           <h2>账号额度明细</h2>
           <div class="stats-table-tools">
             <span id="statsTableSub" class="muted tiny">点击单行「检测额度」可向 chatgpt.com 刷新该账号最新生图额度</span>
+            <input id="statsSearchInput" type="search" class="toolbar-search" spellcheck="false" autocomplete="off" aria-label="搜索额度明细" placeholder="搜索邮箱 / 槽位 / 错误…">
             <button id="statsProblematicBtn" class="btn secondary small" type="button" data-stats-filter="problematic" aria-pressed="false" title="筛选失败率≥40%、Token 24小时内临期、待续期或异常账号">异常 / 临期 (0)</button>
             <button id="statsQuotaSortBtn" class="btn secondary small" type="button">剩余额度排序：从高到低 ↓</button>
           </div>
@@ -361,8 +384,11 @@
 
         <div class="section-head with-top">
           <h2>出口代理与 IP 分流</h2>
+          <div class="pool-actions">
+            <button id="testProxyBtn" type="button" class="btn secondary small">检测代理连通性</button>
+          </div>
         </div>
-        <p class="muted tiny">支持无认证/带账号密码的 <code>http(s)://</code> 与 <code>socks5(h)://</code> 代理（含认证或 SOCKS5 地址自动使用本机主密钥 AES-256-GCM 加密存至 <code>proxy-vault.enc.json</code>，界面仅展示脱敏掩码）。生图、对话、续签、巡检统一生效。</p>
+        <p class="muted tiny">支持无认证/带账号密码的 <code>http(s)://</code> 与 <code>socks5(h)://</code> 代理（含认证或 SOCKS5 地址自动使用本机主密钥 AES-256-GCM 加密存至 <code>proxy-vault.enc.json</code>，界面仅展示脱敏掩码）。生图、对话、续签、巡检统一生效；坏代理连续失败 3 次自动熔断 5 分钟切换备用出口。</p>
         <div class="policy-options">
           <label class="inline-check"><input type="checkbox" id="proxyStickyBySlot">
             <span>按账号槽位固定绑定出口 IP（推荐，降低封号与风控概率）</span></label>
@@ -378,6 +404,7 @@
           <textarea id="proxyPool" class="proxy-textarea" rows="3" spellcheck="false" autocomplete="off" placeholder="http://10.0.0.1:8080&#10;socks5h://user:pass@10.0.0.2:1080"></textarea>
         </label>
         <p id="proxyHint" class="muted tiny"></p>
+        <div id="proxyTestResults" class="proxy-test-results hidden" role="status"></div>
 
         <div class="section-head with-top">
           <h2>低水位与封禁 Webhook 告警</h2>
@@ -422,6 +449,7 @@
         <p class="muted tiny">每次账号尝试一行，含账号哈希标签、结果与错误码；<strong>不含邮箱、密码、Token 或 URL</strong>。排查"为什么没换号"直接看这里。</p>
         <div class="log-toolbar">
           <label class="inline-check"><input type="checkbox" id="logOnlyFailures"> <span>只看失败</span></label>
+          <input id="logSearchInput" type="search" class="toolbar-search" spellcheck="false" autocomplete="off" aria-label="按槽位或错误码过滤日志" placeholder="过滤槽位/错误码（如 s1a2b3 / timeout）">
           <select id="logLimit" class="log-limit" aria-label="日志条数">
             <option value="50">最近 50 条</option>
             <option value="100" selected>最近 100 条</option>

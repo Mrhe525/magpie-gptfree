@@ -304,3 +304,16 @@ footer { text-align: center; margin-top: 18px; color: var(--muted); font-size: 1
 .fail-rate-mid { color: var(--warn); font-weight: 600 }
 .pill.expiry-soon { background: var(--warn-bg); color: var(--warn) }
 .pill.expiry-expired { background: var(--bad-bg); color: var(--bad) }
+.toolbar-search { border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); font: inherit; font-size: 12px; padding: 6px 10px; min-width: 175px; max-width: 240px }
+.batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; margin: 10px 0 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg) }
+.batch-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.account-select { margin-right: 4px; accent-color: var(--accent); cursor: pointer }
+.btn.is-dirty { box-shadow: 0 0 0 2px var(--warn); }
+.proxy-test-results { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
+.proxy-test-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid var(--line) }
+.proxy-test-pill.ok { background: var(--good-bg); color: var(--good); border-color: var(--active-card-border) }
+.proxy-test-pill.fail { background: var(--bad-bg); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 25%, transparent) }
+.backup-box { margin-top: 16px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; background: var(--card) }
+.backup-box summary { cursor: pointer; font-weight: 620; font-size: 13px }
+.backup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px }
+.backup-row input[type="password"] { flex: 1 1 220px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; font-size: 12px; padding: 7px 10px }
