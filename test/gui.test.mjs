@@ -829,6 +829,12 @@ test("GUI supports masked CSV/TXT account export and Webhook test alerts", async
     assert.equal(okAlert.json.ok, true);
     assert.equal(alertCalls.length, 1);
     assert.equal(alertCalls[0].testMode, true);
+
+    // Test POST /api/stats/reset button & endpoint
+    assert.ok(h.html.includes('id="resetStatsBtn"'));
+    const resetRes = await h.api("stats/reset", { all: true });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.json.ok, true);
   } finally {
     await h.close();
   }

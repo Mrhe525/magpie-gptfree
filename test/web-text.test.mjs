@@ -15,10 +15,16 @@ import {
 } from "../lib/codex-pool.mjs";
 import {
   clearTextCooldowns,
+  createWebTextWorkerPool,
   executeWebTextGeneration,
   extractWebTextRequest,
   runWebTextWorker,
 } from "../lib/chatgpt-web-text.mjs";
+import { createInMemoryStatsStore, recordImageCall } from "../lib/pool-stats.mjs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 
 function makeJwt(claims) {
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
@@ -305,4 +311,90 @@ test("poolFetch switches to Web text if reauth produces a Platform token and run
   assert.equal(isWebOnlyToken(oldCodex), false);
   assert.equal(isWebOnlyToken(renewedPlatform), true);
   assert.equal(codexCalls, 0);
+});
+
+test("poolFetch web text skips deactivated accounts and fails over on 429 before first byte", async () => {
+  clearTextCooldowns();
+  const banned = { email: "banned-chat@example.com", accessToken: platformJwt(3600, "banned-chat@example.com") };
+  const limited = { email: "limited-chat@example.com", accessToken: platformJwt(3600, "limited-chat@example.com") };
+  const healthy = { email: "healthy-chat@example.com", accessToken: platformJwt(3600, "healthy-chat@example.com") };
+  const statsStore = createInMemoryStatsStore();
+  await recordImageCall({ email: banned.email, success: false, error: "account_deactivated", deactivated: true }, { statsStore });
+
+  const triedTokens = [];
+  const res = await poolFetch(`${CODEX_BASE}/responses`, {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-luna", input: "hi", stream: false }),
+  }, {
+    read: async () => [banned, limited, healthy],
+    preferredSlot: accountSlotTag(limited.email),
+    statsStore,
+    webTextRunner: async (payload) => {
+      triedTokens.push(payload.access_token);
+      if (payload.access_token === limited.accessToken) {
+        return { ok: false, http_status: 429, error_code: "rate_limit_exceeded", retry_after: 30 };
+      }
+      return { ok: true, text: "hello from healthy" };
+    },
+  });
+  try {
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.output_text, "hello from healthy");
+    assert.deepEqual(triedTokens, [limited.accessToken, healthy.accessToken]);
+  } finally {
+    clearTextCooldowns();
+  }
+});
+
+test("createWebTextWorkerPool multiplexes concurrent streaming requests on one Python PID", async () => {
+  const pythonCmd = process.platform === "win32" ? "python" : "python3";
+  if (spawnSync(pythonCmd, ["--version"]).status !== 0) return;
+  const tmp = await mkdtemp(join(tmpdir(), "gptfree-text-mux-"));
+  const script = join(tmp, "text_mux.py");
+  await writeFile(
+    script,
+    "import concurrent.futures, json, os, sys, threading, time\n" +
+      "lock = threading.Lock()\n" +
+      "def emit(obj):\n" +
+      "  with lock:\n" +
+      "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+      "    sys.stdout.flush()\n" +
+      "def handle(req):\n" +
+      "  rid = req.pop('_req_id', '')\n" +
+      "  tag = req.get('model', 'm')\n" +
+      "  emit({'_req_id': rid, 'type': 'delta', 'delta': tag + ':'})\n" +
+      "  time.sleep(0.06)\n" +
+      "  emit({'_req_id': rid, 'type': 'delta', 'delta': str(os.getpid())})\n" +
+      "  emit({'_req_id': rid, 'ok': True, 'type': 'done', 'text': f'{tag}:{os.getpid()}'})\n" +
+      "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n" +
+      "  for line in sys.stdin.buffer:\n" +
+      "    if not line.strip(): continue\n" +
+      "    data = json.loads(line.decode('utf-8'))\n" +
+      "    if data.get('_cancel_id'): continue\n" +
+      "    ex.submit(handle, data)\n",
+    "utf8",
+  );
+  const pool = createWebTextWorkerPool({
+    python: async () => pythonCmd,
+    workerPath: script,
+    maxWorkers: 1,
+    maxConcurrencyPerWorker: 4,
+    idleTtlMs: 5000,
+  });
+  try {
+    const d1 = [], d2 = [];
+    const [r1, r2] = await Promise.all([
+      pool.run({ model: "m1" }, { onDelta: (d) => d1.push(d) }),
+      pool.run({ model: "m2" }, { onDelta: (d) => d2.push(d) }),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(d1.join(""), r1.text);
+    assert.equal(d2.join(""), r2.text);
+    assert.equal(r1.text.split(":")[1], r2.text.split(":")[1], "both streams should share 1 Python PID");
+  } finally {
+    pool.destroyAll();
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

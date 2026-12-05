@@ -204,3 +204,40 @@ test("runBatch invokes checkQuota best-effort after saving & reporting progress 
     "quota:q2@example.com",
   ]);
 });
+
+test("runBatch supports concurrent execution and passes per-account resolveProxy to login & verifyToken", async () => {
+  const content = [
+    `c1@example.com----pw1----${seed}`,
+    `c2@example.com----pw2----${seed}`,
+    `c3@example.com----pw3----${seed}`,
+    `c4@example.com----pw4----${seed}`,
+  ].join("\n");
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const loginProxies = new Map();
+  const verifyProxies = new Map();
+  const res = await runBatch({
+    file: "virtual.txt",
+    read: async () => content,
+    consent: true,
+    concurrency: 3,
+    resolveProxy: (acc) => `socks5h://u:p@10.0.0.${acc.email[1]}:1080`,
+    login: async (acc, opts) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      loginProxies.set(acc.email, opts.proxy);
+      await new Promise((r) => setTimeout(r, 30));
+      inFlight--;
+      return { tokens: { access: "tok-" + acc.email, refresh: "", id: "" } };
+    },
+    verifyToken: async (_tok, opts) => {
+      verifyProxies.set(opts.expectedEmail, opts.proxy);
+      return { accepted: true };
+    },
+    savePool: async () => {},
+  });
+  assert.equal(res.added, 4);
+  assert.ok(maxInFlight >= 2, `expected concurrent batch import, got maxInFlight=${maxInFlight}`);
+  assert.equal(loginProxies.get("c1@example.com"), "socks5h://u:p@10.0.0.1:1080");
+  assert.equal(verifyProxies.get("c4@example.com"), "socks5h://u:p@10.0.0.4:1080");
+});

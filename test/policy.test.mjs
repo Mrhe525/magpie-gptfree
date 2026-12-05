@@ -14,7 +14,8 @@ import {
   writeSettings,
 } from "../lib/pool-settings.mjs";
 import { isAccountExpiringSoon, runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
-import { createInMemoryStatsStore, readErrorBreakdown, recordQuotaCheck } from "../lib/pool-stats.mjs";
+import { createInMemoryStatsStore, readErrorBreakdown, readPoolStats, recordImageCall, recordQuotaCheck, resetCallStats } from "../lib/pool-stats.mjs";
+import { listPool, removePool, upsertPool } from "../lib/pool-vault.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
 import { createGuiService } from "../lib/gui-service.mjs";
@@ -737,6 +738,78 @@ test("pool-alerts formats platform payloads, enforces low-water thresholds, and 
   });
   assert.equal(low3.sent, true);
   assert.equal(sentBodies.length, 2);
+});
+
+test("sliding window recentOutcomes lets recovered accounts outrank recently failing ones", () => {
+  const recovered = { email: "recovered@example.com" };
+  const newlyFlaky = { email: "newflaky@example.com" };
+  const stats = {
+    accounts: {
+      // Old historical failures (failCalls=10), but recent 5 calls all succeeded -> recovered!
+      [accountSlotTag(recovered.email)]: {
+        imageQuota: 10, successCalls: 5, failCalls: 10, recentOutcomes: [1, 1, 1, 1, 1],
+        quotaCheckedAt: new Date().toISOString(),
+      },
+      // Old historical successes, but recent 5 calls mostly failed -> deprioritized!
+      [accountSlotTag(newlyFlaky.email)]: {
+        imageQuota: 10, successCalls: 20, failCalls: 4, recentOutcomes: [0, 0, 0, 1, 0],
+        quotaCheckedAt: new Date().toISOString(),
+      },
+    },
+  };
+  const ordered = rotateAccountsForTest([newlyFlaky, recovered], stats, {
+    strategy: "quotaFirst",
+    skipRateLimited: true,
+    respectPreferredSlot: false,
+    prioritySlots: [],
+  });
+  assert.equal(ordered[0].email, "recovered@example.com");
+  assert.equal(ordered[1].email, "newflaky@example.com");
+});
+
+test("group-commit pool-stats disk writes preserve all concurrent updates and resetCallStats clears counters", async () => {
+  const dir = await tempDir("stats-group-commit");
+  const statsFile = join(dir, "pool-stats.json");
+  try {
+    await recordQuotaCheck({ email: "a@example.com", quota: 25 }, { statsFile });
+    await Promise.all(Array.from({ length: 10 }, () =>
+      recordImageCall({ email: "a@example.com", success: true }, { statsFile }),
+    ));
+    const after = await readPoolStats({ statsFile });
+    const rec = after.accounts[accountSlotTag("a@example.com")];
+    assert.equal(rec.successCalls, 10);
+    assert.equal(rec.recentOutcomes.length, 10);
+    assert.equal(rec.imageQuota, 15);
+
+    await resetCallStats({ all: true }, { statsFile });
+    const cleared = await readPoolStats({ statsFile });
+    const rec2 = cleared.accounts[accountSlotTag("a@example.com")];
+    assert.equal(rec2.successCalls, 0);
+    assert.equal(rec2.failCalls, 0);
+    assert.deepEqual(rec2.recentOutcomes, []);
+    assert.equal(rec2.imageQuota, 15, "quota must be preserved when resetting call stats");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("lock-free cached listPool stays immediately coherent across upsertPool and removePool", async () => {
+  const dir = await tempDir("vault-cache");
+  try {
+    assert.deepEqual(await listPool({ root: dir }), []);
+    await upsertPool({ email: "u1@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: "t1" }, { root: dir });
+    const r1 = await listPool({ root: dir });
+    const r2 = await listPool({ root: dir });
+    assert.equal(r1.length, 1);
+    assert.equal(r2[0].accessToken, "t1");
+    await upsertPool({ email: "u1@example.com", password: "p", totp: "JBSWY3DPEHPK3PXP", accessToken: "t2" }, { root: dir });
+    const r3 = await listPool({ root: dir });
+    assert.equal(r3[0].accessToken, "t2");
+    await removePool("u1@example.com", { root: dir });
+    assert.deepEqual(await listPool({ root: dir }), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 // --- helpers -------------------------------------------------------------

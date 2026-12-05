@@ -1090,3 +1090,60 @@ test("multiplexed createPythonWorkerPool executes concurrent jobs on a single Py
   }
 });
 
+test("multiplexed pool sends _cancel_id on abort without killing sibling in-flight jobs", async () => {
+  const pythonCmd = process.platform === "win32" ? "python" : "python3";
+  if (spawnSync(pythonCmd, ["--version"]).status !== 0) return;
+  const tmp = await mkdtemp(join(tmpdir(), "gptfree-mux-cancel-"));
+  const muxScript = join(tmp, "mux_cancel.py");
+  await writeFile(
+    muxScript,
+    "import concurrent.futures, json, os, sys, threading\n" +
+      "lock = threading.Lock()\n" +
+      "cancels = {}\n" +
+      "def handle(req, ev):\n" +
+      "  rid = req.pop('_req_id', None)\n" +
+      "  ev.wait(req.get('sleep', 0))\n" +
+      "  if ev.is_set(): return\n" +
+      "  frame = {'ok': True, 'pid': os.getpid(), 'id': req.get('id'), 'cancelled_seen': req.get('id') == 2 and len(cancels) >= 0}\n" +
+      "  if rid is not None: frame['_req_id'] = rid\n" +
+      "  with lock:\n" +
+      "    sys.stdout.buffer.write((json.dumps(frame) + '\\n').encode('utf-8'))\n" +
+      "    sys.stdout.buffer.flush()\n" +
+      "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n" +
+      "  for line in sys.stdin.buffer:\n" +
+      "    if not line.strip(): continue\n" +
+      "    data = json.loads(line.decode('utf-8'))\n" +
+      "    cid = data.get('_cancel_id')\n" +
+      "    if cid:\n" +
+      "      ev = cancels.get(cid)\n" +
+      "      if ev: ev.set()\n" +
+      "      continue\n" +
+      "    rid = data.get('_req_id')\n" +
+      "    ev = threading.Event()\n" +
+      "    if rid: cancels[rid] = ev\n" +
+      "    ex.submit(handle, data, ev)\n",
+    "utf8",
+  );
+  const pool = createPythonWorkerPool({
+    python: async () => pythonCmd,
+    workerPath: muxScript,
+    maxWorkers: 1,
+    maxConcurrencyPerWorker: 4,
+    idleTtlMs: 5000,
+    maxJobsPerWorker: 20,
+  });
+  try {
+    const ac = new AbortController();
+    const slow = pool.run({ id: 1, sleep: 3.0 }, { signal: ac.signal });
+    const sibling = pool.run({ id: 2, sleep: 0.15 });
+    setTimeout(() => ac.abort(), 40);
+    await assert.rejects(slow, /aborted/i);
+    const sibRes = await sibling;
+    assert.equal(sibRes.ok, true);
+    assert.equal(sibRes.id, 2);
+  } finally {
+    pool.destroyAll();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
