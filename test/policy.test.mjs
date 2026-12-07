@@ -14,7 +14,7 @@ import {
   writeSettings,
 } from "../lib/pool-settings.mjs";
 import { isAccountExpiringSoon, runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
-import { createInMemoryStatsStore, readErrorBreakdown, readPoolStats, recordImageCall, recordQuotaCheck, resetCallStats } from "../lib/pool-stats.mjs";
+import { createInMemoryStatsStore, describeFailureReason, readErrorBreakdown, readPoolStats, recordImageCall, recordQuotaCheck, resetCallStats } from "../lib/pool-stats.mjs";
 import { listPool, removePool, upsertPool } from "../lib/pool-vault.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
@@ -613,9 +613,19 @@ test("readErrorBreakdown aggregates failure codes and average latency without le
     assert.equal(eb.failedCalls, 3);
     assert.equal(eb.avgDurationMs, 13500);
     assert.equal(eb.byCode[0].code, "worker_timeout");
+    assert.equal(eb.byCode[0].label, "生图进程等待超时");
+    assert.ok(eb.byCode[0].detail.length > 0);
     assert.equal(eb.byCode[0].count, 2);
     assert.equal(eb.byCode[1].code, "account_deactivated");
+    assert.equal(eb.byCode[1].label, "账号已被官方停用");
     assert.equal(eb.byCode[1].count, 1);
+
+    assert.equal(describeFailureReason("timeout", 504).label, "等待出图超时");
+    assert.equal(describeFailureReason("stream_timeout", 504).label, "响应流卡死超时");
+    assert.equal(describeFailureReason("http_502", 502).label, "上游网关异常");
+    assert.equal(describeFailureReason("http_400", 400).label, "请求被上游拒绝");
+    assert.equal(describeFailureReason("http_504", 504).label, "上游网关超时");
+    assert.equal(describeFailureReason("http_418", 418).label, "上游返回 HTTP 418");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
