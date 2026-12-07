@@ -154,6 +154,8 @@ test("image model catalog exposes Magpie host.js @ai-sdk/openai-compatible schem
   assert.equal(img.api.id, "gpt-image-2");
   assert.equal(img.api.url, CODEX_BASE);
   assert.equal(img.api.npm, "@ai-sdk/openai-compatible");
+  assert.equal(img.free, true);
+  assert.deepEqual(img.cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
   assert.equal(img.capabilities.input.text, true);
   assert.equal(img.capabilities.input.image, true);
   assert.equal(img.capabilities.output.text, false);
