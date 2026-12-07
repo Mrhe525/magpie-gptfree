@@ -872,11 +872,17 @@
         const avgText = typeof eb.avgDurationMs === "number" ? ` · 平均耗时 ${(eb.avgDurationMs / 1000).toFixed(1)}s` : "";
         $("errorBreakdownMeta").textContent = `最近 ${eb.totalCalls} 次尝试 · 成功率 ${rate}% · 失败 ${eb.failedCalls} 次${avgText}`;
         $("errorBreakdownPills").replaceChildren(...eb.byCode.map((item) => {
-          const isWarn = item.code === "rate_limited" || item.code === "image_quota_exhausted";
-          const label = item.status && !item.code.includes(String(item.status))
-            ? `${item.code} (${item.status}) × ${item.count}`
-            : `${item.code} × ${item.count}`;
-          return el("span", isWarn ? "error-pill warn" : "error-pill", label);
+          const isWarn = ["rate_limited", "rate_limit_exceeded", "image_quota_exhausted", "http_429", "cancelled", "http_499"].includes(item.code);
+          const fallback = describeFailureCode(item.code, item.status);
+          const titleText = item.label || fallback.label;
+          const detailText = item.detail || fallback.detail;
+          const statusSuffix = item.status && !titleText.includes(String(item.status)) ? ` (${item.status})` : "";
+          const pill = el("span", isWarn ? "error-pill warn" : "error-pill", `${titleText}${statusSuffix} × ${item.count}`);
+          const rawRef = item.status && !String(item.code || "").includes(String(item.status))
+            ? `${item.code} / HTTP ${item.status}`
+            : (item.code || (item.status ? `HTTP ${item.status}` : ""));
+          pill.title = `${titleText}${rawRef ? `（${rawRef}）` : ""}：${detailText}`;
+          return pill;
         }));
       } else {
         ebBox.classList.add("hidden");
@@ -1783,6 +1789,63 @@
       `${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  const FAILURE_CODE_LABELS = {
+    timeout: { label: "等待出图超时", detail: "上游排队或生成耗时超过等待上限，属上游偶发拥堵，可自动切号重试" },
+    worker_timeout: { label: "生图进程等待超时", detail: "本地 Worker 在超时窗口内未收到完成结果，属上游响应过慢" },
+    stream_timeout: { label: "响应流卡死超时", detail: "SSE 长连接中途无进展触发硬超时断开，号池会自动释放槽位" },
+    http_504: { label: "上游网关超时", detail: "OpenAI 或代理链路在规定时间内未返回响应" },
+    upstream_504: { label: "上游网关超时", detail: "OpenAI 或代理链路在规定时间内未返回响应" },
+    http_502: { label: "上游网关异常", detail: "OpenAI 返回 502 或代理网络瞬断，属临时网络/上游抖动" },
+    upstream_502: { label: "上游网关异常", detail: "OpenAI 返回 502 或代理网络瞬断，属临时网络/上游抖动" },
+    http_503: { label: "上游服务暂不可用", detail: "上游服务过载或临时维护，稍后自动恢复" },
+    upstream_503: { label: "上游服务暂不可用", detail: "上游服务过载或临时维护，稍后自动恢复" },
+    upstream_unavailable: { label: "上游连接中断", detail: "上游服务无响应或网络异常断开，属临时波动" },
+    http_500: { label: "上游内部错误", detail: "OpenAI 服务端返回 500 内部异常，属上游偶发故障" },
+    upstream_error: { label: "上游返回异常", detail: "OpenAI 接口返回异常状态，属上游临时故障" },
+    upstream_http_error: { label: "上游接口异常", detail: "OpenAI 接口返回非预期 HTTP 错误" },
+    http_400: { label: "请求被上游拒绝", detail: "提示词、参考图或参数不被上游接受，切号通常无效，请检查请求内容" },
+    upstream_bad_request: { label: "请求参数被上游拒绝", detail: "提示词、参考图或参数格式不被上游接受，请检查请求内容" },
+    content_policy_violation: { label: "触发内容安全限制", detail: "提示词或输入图命中 OpenAI 内容审核策略，请修改提示词后重试" },
+    upstream_text_reply: { label: "上游仅回复文字未出图", detail: "ChatGPT 只返回文本说明而未生成图片，常见于提示词被委婉拒画" },
+    rate_limited: { label: "触发频率限流", detail: "账号短时间请求过频被限流，号池会自动冷却并切号" },
+    rate_limit_exceeded: { label: "触发频率限流", detail: "账号短时间请求过频被限流，号池会自动冷却并切号" },
+    http_429: { label: "触发频率限流", detail: "账号短时间请求过频被限流，号池会自动冷却并切号" },
+    image_quota_exhausted: { label: "账号生图额度用尽", detail: "该账号当前周期生图配额归零，号池会自动冷却并在恢复后启用" },
+    unauthorized: { label: "账号授权已失效", detail: "登录态过期或被撤销，需自动续签或重新授权" },
+    authorization_required: { label: "账号需要重新授权", detail: "登录凭据失效且未能自动续签，需重新登录授权" },
+    invalid_token: { label: "访问令牌无效", detail: "Token 校验未通过或已吊销，需续签刷新" },
+    http_401: { label: "账号授权已失效", detail: "登录态过期或被撤销，需自动续签或重新授权" },
+    account_deactivated: { label: "账号已被官方停用", detail: "OpenAI 已封禁或停用该账号，号池已自动隔离" },
+    forbidden: { label: "上游拒绝访问", detail: "请求被上游或风控策略拦截，可能与出口代理 IP 信誉有关" },
+    http_403: { label: "上游拒绝访问", detail: "请求被上游或风控策略拦截，可能与出口代理 IP 信誉有关" },
+    cloudflare_challenge: { label: "触发 Cloudflare 验证", detail: "当前出口 IP 命中人机质询，建议更换干净代理节点" },
+    arkose_required: { label: "触发人机风控验证", detail: "上游要求额外 Arkose 验证，建议切换代理或等待冷却" },
+    proxy_error: { label: "代理连接失败", detail: "代理节点无法连通或超时，连续失败将自动触发代理熔断" },
+    network_error: { label: "网络连接失败", detail: "访问上游时网络异常中断，请检查出口网络或代理状态" },
+    estuary_download_failed: { label: "成品图下载中断", detail: "图片已生成但从上游下载图片数据时连接断开" },
+    worker_start_failed: { label: "本地进程启动失败", detail: "本地 Python Worker 启动异常，请检查运行环境" },
+    worker_crashed: { label: "本地进程异常退出", detail: "本地 Python Worker 中途崩溃重启，系统会自动重建" },
+    worker_error: { label: "本地进程执行异常", detail: "本地 Worker 处理请求时发生未预期异常" },
+    invalid_worker_output: { label: "进程返回格式异常", detail: "本地 Worker 返回数据不完整或无法解析" },
+    dependencies_missing: { label: "缺少 Python 依赖", detail: "本地 Python 环境缺少必要依赖包" },
+    model_not_found: { label: "模型不可用", detail: "当前账号不支持所请求的模型或模型已下线" },
+    http_404: { label: "接口或模型不存在", detail: "上游返回 404，所请求模型或资源不可用" },
+    cancelled: { label: "请求已取消", detail: "调用方在生成完成前主动中断了请求" },
+    http_499: { label: "请求已取消", detail: "调用方在生成完成前主动中断了请求" },
+    http_507: { label: "本地任务记录写入失败", detail: "写入本地任务状态时出错，请检查磁盘空间与目录权限" },
+    result_unknown: { label: "结果状态待确认", detail: "请求已提交但等待返回期间中断，实际可能已扣减额度" },
+  };
+
+  function describeFailureCode(code, status) {
+    const key = String(code || "").trim().toLowerCase();
+    if (FAILURE_CODE_LABELS[key]) return FAILURE_CODE_LABELS[key];
+    const m = key.match(/^http_(\d{3})$/);
+    const num = m ? Number(m[1]) : (typeof status === "number" ? status : null);
+    if (num && FAILURE_CODE_LABELS[`http_${num}`]) return FAILURE_CODE_LABELS[`http_${num}`];
+    if (num) return { label: `上游返回 HTTP ${num}`, detail: `上游接口返回 HTTP ${num} 错误` };
+    return { label: code || "其他未知原因", detail: "未归类的失败事件，可在「运行日志」中查看时间线明细" };
+  }
+
   function describeEvent(event) {
     if (event.event === "quota_sweep" || event.event === "quota_sweep_done") {
       const bits = [];
@@ -1797,7 +1860,7 @@
         if (event.skipped !== undefined) bits.push(`跳过 ${event.skipped}`);
       } else {
         bits.push(event.renewed ? "巡检自动续签成功" : "巡检单个账号失败");
-        if (event.code) bits.push(event.code);
+        if (event.code) bits.push(describeFailureCode(event.code, event.status).label);
         if (event.reason) bits.push(event.reason);
       }
       return { level: event.ok === false ? "fail" : "ok", text: bits.join(" · ") };
@@ -1812,7 +1875,7 @@
       const minutes = Math.round(Number(event.retryAfter) / 60);
       bits.push(`冷却 ${minutes >= 60 ? Math.round(minutes / 60) + " 小时" : minutes + " 分钟"}`);
     }
-    if (event.code) bits.push(event.code);
+    if (event.code) bits.push(describeFailureCode(event.code, event.status).label);
     if (typeof event.durationMs === "number") bits.push(`${(event.durationMs / 1000).toFixed(1)}s`);
     if (event.tried !== undefined) bits.push(`候选 ${event.tried} 个`);
     const level = event.ok === true ? "ok" : (event.rateLimited === true ? "warn" : "fail");
@@ -1827,7 +1890,8 @@
     const rows = lastLogEvents.filter((event) => {
       if (onlyFailures && !(event.ok === false || event.rateLimited === true || event.event === "quota_sweep")) return false;
       if (!query) return true;
-      const hay = [event.event, event.slot, event.code, event.status, event.reason].filter(Boolean).join(" ").toLowerCase();
+      const codeLabel = event.code ? describeFailureCode(event.code, event.status).label : "";
+      const hay = [event.event, event.slot, event.code, codeLabel, event.status, event.reason].filter(Boolean).join(" ").toLowerCase();
       return hay.includes(query);
     });
     if (!rows.length) {
